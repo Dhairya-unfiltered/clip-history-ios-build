@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD_DIR="$ROOT_DIR/build"
+PROJECT_PATH="$ROOT_DIR/ClipboardHistory.xcodeproj"
+APP_PATH="$BUILD_DIR/Build/Products/Release-iphoneos/ClipboardHistory.app"
+IPA_STAGE="$BUILD_DIR/ipa"
+IPA_PATH="$BUILD_DIR/ClipboardHistory-unsigned.ipa"
+
+cd "$ROOT_DIR"
+
+rm -rf "$BUILD_DIR"
+xcodegen generate --spec "$ROOT_DIR/project.yml"
+
+xcodebuild \
+  -project "$PROJECT_PATH" \
+  -scheme ClipboardHistory \
+  -configuration Release \
+  -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
+  -derivedDataPath "$BUILD_DIR" \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  build
+
+test -d "$APP_PATH"
+test -d "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex"
+
+rm -rf "$IPA_STAGE"
+mkdir -p "$IPA_STAGE/Payload"
+ditto "$APP_PATH" "$IPA_STAGE/Payload/ClipboardHistory.app"
+
+cd "$IPA_STAGE"
+/usr/bin/zip -qry "$IPA_PATH" Payload
+
+echo "Built $IPA_PATH"
+
