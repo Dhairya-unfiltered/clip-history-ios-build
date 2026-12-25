@@ -7,13 +7,22 @@ globalThis.document={getElementById:()=>({textContent:""})};
 let messages=[];
 globalThis.webkit={messageHandlers:{clipWasm:{postMessage:m=>messages.push(m)}}};
 globalThis.createNeedle=require("../VoiceWASMAssets/needle.js");
-for(const name of ["wasm","hi","gu"])require("../VoiceWASMAssets/shruti-"+name+"-bytes.js");
-require("../VoiceWASMAssets/shruti.js");
-async function main(){
+async function freshSession(){
+ // Exactly as in production: one fresh content process / JS context per session.
+ for(const name of ["wasm","hi","gu"]){
+   const p=require.resolve("../VoiceWASMAssets/shruti-"+name+"-bytes.js");
+   delete require.cache[p];require(p);
+ }
+ const p=require.resolve("../VoiceWASMAssets/shruti.js");
+ delete require.cache[p];require(p);
+ messages=[];
  const start=Date.now();
  assert.strictEqual(await clipWasmPrepare("prepare"),true);
  assert.equal(messages.length,1);assert.equal(messages[0].type,"ready");
  console.log("SHRUTI PAGE COLD",Date.now()-start);
+ messages=[];
+}
+async function main(){
  const cases=[
   ["english","result",/please send (?:the|a) blue report tomorrow/i],
   ["mixed-hi","result",/office meeting/],
@@ -29,7 +38,7 @@ async function main(){
    const p=(process.argv[2]||"benchmark")+"/"+name+".pcm";
    if(name!=="silence"&&!fs.existsSync(p)){console.log("Unavailable benchmark sample",name);continue;}
    const pcm=name==="silence"?Buffer.alloc(32000):fs.readFileSync(p);
-   messages=[];const start=Date.now();
+   await freshSession();const start=Date.now();
    await clipWasmRun(name,pcm.toString("base64"),"auto");
    const elapsed=Date.now()-start;
    assert.equal(messages.length,1);
@@ -38,6 +47,8 @@ async function main(){
    assert.equal(messages[0].type,type);
    assert.match(messages[0].text,expected);
    assert.ok(elapsed<2000,"Short utterance exceeds CI target");
+   await clipWasmRun(name,pcm.toString("base64"),"auto");
+   assert.equal(messages.length,1,"One session must never emit a second result");
  }
 
  // Additional real Indian-English test rows are intentionally observational:
@@ -45,7 +56,7 @@ async function main(){
  for(const name of ["real-en0","real-en2","real-en3","real-en4"]){
    const p=(process.argv[2]||"benchmark")+"/"+name+".pcm";
    if(!fs.existsSync(p))continue;
-   messages=[];const start=Date.now();
+   await freshSession();const start=Date.now();
    await clipWasmRun(name,fs.readFileSync(p).toString("base64"),"auto");
    console.log("SHRUTI PAGE OBSERVATION",name,Date.now()-start,"ms",JSON.stringify(messages[0]),"reference",fs.readFileSync(p.replace(".pcm",".txt"),"utf8"));
    assert.equal(messages.length,1);assert.ok(["result","error"].includes(messages[0].type));
@@ -60,11 +71,11 @@ async function main(){
    }
  }
  const dir=(process.argv[2]||"benchmark");
- const three=["real-hi1","real-gu3","real-hi3"].map(name=>dir+"/"+name+".pcm");
- if(three.every(f=>fs.existsSync(f))){
+ const four=["real-hi1","real-gu2","real-hi3","real-gu3"].map(name=>dir+"/"+name+".pcm");
+ if(four.every(f=>fs.existsSync(f))){
    const pause=Buffer.alloc(32000);
-   const pcm=Buffer.concat([fs.readFileSync(three[0]),pause,fs.readFileSync(three[1]),pause,fs.readFileSync(three[2])]);
-   messages=[];const start=Date.now();
+   const pcm=Buffer.concat([fs.readFileSync(four[0]),pause,fs.readFileSync(four[1]),pause,fs.readFileSync(four[2]),pause,fs.readFileSync(four[3])]);
+   await freshSession();const start=Date.now();
    await clipWasmRun("long-switch",pcm.toString("base64"),"auto");
    console.log("SHRUTI PAGE LONG SWITCH",pcm.length/32000,"seconds audio",Date.now()-start,"ms",JSON.stringify(messages[0]));
    assert.equal(messages.length,1);
