@@ -37,8 +37,12 @@ enum VoiceSpeechEngine {
         var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
     }
 
+    private static let inferenceLock = NSLock()
+
     static func transcribe(file url: URL, model: URL, language: VoiceLanguage,
                            cancellation: Cancellation = Cancellation()) throws -> String {
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
         if cancellation.isCancelled { throw Failure.cancelled }
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         guard file.processingFormat.sampleRate == 16000,
@@ -59,7 +63,11 @@ enum VoiceSpeechEngine {
 
         var contextParams = whisper_context_default_params()
         // Foreground-only Metal inference for speed. The framework also contains CPU kernels.
+        #if os(macOS) || targetEnvironment(simulator)
+        contextParams.use_gpu = false
+        #else
         contextParams.use_gpu = true
+        #endif
         guard let context = model.path.withCString({ whisper_init_from_file_with_params($0, contextParams) }) else {
             throw Failure.loadFailed
         }
