@@ -327,10 +327,15 @@ final class WordSuggestionEngine {
         good morning|good night|good evening|thank you|thank you so much|thanks a lot|see you|see you tomorrow|take care|all good|sounds good|let me know|please let me know|by the way|of course|happy birthday|happy holidays|have a nice day|how are you|how is it going|no problem|no worries|on my way|talk to you later|can't wait|don't worry|looking forward|well done|great work|nice work|kem cho|kem chho|kem chhe|kem che|maja ma|maja maa|saru chhe|saras chhe|shu thayu|su thayu|shu kare chhe|shu kare che|mane khabar nathi|mane khabar chhe|mane game chhe|mane game che|tane khabar chhe|tane khabar che|barabar chhe|barabar che|vandho nathi|koi vandho nathi|aaje savare|kale maliye|pachhi maliye|pachi maliye|aavjo|aavu chhe|khub saras|ghanu saru|badhu saru|hu avu chhu|hu aavu chu|aapde maliye|aapde jaiye|thai gayu|thai jase|thayi jashe|thay chhe|thay che|karvu chhe|karvu che|javanu chhe|javanu che|jamyu ke nahi|khali vaat|kai vando nathi|kaise ho|kaise hain|kya haal hai|kya hua|kya kar rahe ho|kya karna hai|kya bataun|achha hai|accha hai|theek hai|thik hai|sahi hai|bilkul sahi|bahut achha|bohot achha|koi baat nahi|koi problem nahi|kal milte hain|phir milte hain|abhi aa raha|abhi aata hu|abhi aati hu|ho gaya|ho jayega|kar raha hu|kar rahi hu|kar rahe hain|karna hai|karna chahiye|lagta hai|lag raha hai|mujhe lagta hai|mujhe pata nahi|mujhe pata hai|maaf karna|chalo theek hai|ghar pe hu|ghar pe hoon|kaam ho gaya|kaam kar raha|jaa raha hu|jaa rahi hu
         """
         // Put conversational phrase completion ahead of rarer technical terms.
-        return common.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            + phrases.split(separator: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            + conversational.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            + broad.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            + tech.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        func words(_ text: String) -> [String] {
+            text.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
+        }
+        var result: [String] = words(common)
+        let phraseWords: [String] = phrases.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        result.append(contentsOf: phraseWords)
+        result.append(contentsOf: words(conversational))
+        result.append(contentsOf: words(broad))
+        result.append(contentsOf: words(tech))
+        return result
     }()
 }

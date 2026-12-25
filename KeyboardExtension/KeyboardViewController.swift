@@ -5,6 +5,15 @@ private final class ClickInputView: UIInputView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { true }
 }
 
+/// Keep the visual key gap, but accept touches in the adjoining half-gap.
+/// No giant overlapping hit regions or autocorrection of typed letters.
+private final class TouchKeyButton: UIButton {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard isEnabled, !isHidden else { return false }
+        return bounds.insetBy(dx: -1.5, dy: -1.5).contains(point)
+    }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private enum Panel { case keys, history, emoji, voice }
     private let store = HistoryStore.shared
@@ -81,6 +90,7 @@ final class KeyboardViewController: UIInputViewController {
     private var emojiSearchButton: UIButton?
     private var preview: UILabel?
     private let feedback = UISelectionFeedbackGenerator()
+    private var suggestionRefreshQueued = false
 
     override func loadView() {
         view = ClickInputView(frame: .zero, inputViewStyle: .keyboard)
@@ -225,6 +235,7 @@ final class KeyboardViewController: UIInputViewController {
         timer = t
         updateActions()
         refreshSuggestions()
+        feedback.prepare()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -249,15 +260,15 @@ final class KeyboardViewController: UIInputViewController {
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
         voiceContextChanged()
-        updateActions()
-        refreshSuggestions()
+        copyButton?.isEnabled = ClipboardEngine.copyEnabled(access: hasFullAccess, selection: hasFullAccess ? textDocumentProxy.selectedText : nil)
+        queueSuggestionRefresh()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         voiceContextChanged()
-        updateActions()
-        refreshSuggestions()
+        // Don't query UIPasteboard or rebuild toolbar icons for every keystroke.
+        queueSuggestionRefresh()
     }
 
     private func configureTool(_ button: UIButton, icon: String, title: String, action: @escaping () -> Void) {
@@ -312,6 +323,17 @@ final class KeyboardViewController: UIInputViewController {
         }
         dictionaryPending = hasFullAccess && WordDictionaryTransfer.hasPending
         refreshSuggestions()
+    }
+
+    private func queueSuggestionRefresh() {
+        guard !suggestionRefreshQueued else { return }
+        suggestionRefreshQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.suggestionRefreshQueued = false
+            guard self.viewIfLoaded?.window != nil else { return }
+            self.refreshSuggestions()
+        }
     }
 
     private func refreshSuggestions() {
@@ -625,7 +647,8 @@ final class KeyboardViewController: UIInputViewController {
     private func key(_ title: String, icon: String? = nil, special: Bool = false, action: @escaping () -> Void) -> UIButton {
         // System buttons fade their titles/images on state and title changes.
         // Keyboard keys already provide explicit pressed-color, sound and pop-up feedback.
-        let b = UIButton(type: .custom)
+        let b = TouchKeyButton(type: .custom)
+        b.isExclusiveTouch = false
         b.adjustsImageWhenHighlighted = false
         if let icon = icon {
             b.setImage(UIImage(systemName: icon), for: .normal)
@@ -649,14 +672,14 @@ final class KeyboardViewController: UIInputViewController {
             guard let self = self, let b = b else { return }
             UIDevice.current.playInputClick()
             self.feedback.selectionChanged()
-            self.feedback.prepare()
             b.backgroundColor = .systemGray3
             if pop { self.showPreview(b.currentTitle ?? title, over: b) }
         }, for: .touchDown)
         b.addAction(UIAction { [weak self, weak b] _ in
+            // Deliver the text before doing visual cleanup.
+            action()
             self?.hidePreview()
             b?.backgroundColor = normalColor
-            action()
         }, for: .touchUpInside)
         b.addAction(UIAction { [weak self, weak b] _ in
             self?.hidePreview()
@@ -666,36 +689,43 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func showPreview(_ text: String, over button: UIView) {
-        hidePreview()
         let rect = button.convert(button.bounds, to: view)
-        let label = UILabel()
+        let label: UILabel
+        if let existing = preview {
+            label = existing
+        } else {
+            label = UILabel()
+            label.textAlignment = .center
+            label.font = .systemFont(ofSize: 34, weight: .medium)
+            label.textColor = .label
+            label.backgroundColor = .systemBackground
+            label.layer.cornerRadius = 9
+            label.layer.shadowColor = UIColor.black.cgColor
+            label.layer.shadowOpacity = 0.22
+            label.layer.shadowRadius = 5
+            label.layer.shadowOffset = CGSize(width: 0, height: 2)
+            label.layer.borderWidth = 0.5
+            label.layer.borderColor = UIColor.separator.cgColor
+            label.layer.masksToBounds = false
+            label.isUserInteractionEnabled = false
+            label.isAccessibilityElement = false
+            view.addSubview(label)
+            preview = label
+        }
         label.text = text
-        label.textAlignment = .center
-        label.font = .systemFont(ofSize: 34, weight: .medium)
-        label.textColor = .label
-        label.backgroundColor = .systemBackground
-        label.layer.cornerRadius = 9
-        label.layer.shadowColor = UIColor.black.cgColor
-        label.layer.shadowOpacity = 0.22
-        label.layer.shadowRadius = 5
-        label.layer.shadowOffset = CGSize(width: 0, height: 2)
-        label.layer.borderWidth = 0.5
-        label.layer.borderColor = UIColor.separator.cgColor
-        label.layer.masksToBounds = false
-        label.isUserInteractionEnabled = false
         let width = max(48, rect.width + 13)
         label.frame = CGRect(x: max(2, min(rect.midX - width / 2, view.bounds.width - width - 2)),
                              y: max(1, rect.minY - 60), width: width, height: 61)
-        view.addSubview(label)
-        preview = label
+        view.bringSubviewToFront(label)
+        label.isHidden = false
     }
 
-    private func hidePreview() { preview?.removeFromSuperview(); preview = nil }
+    private func hidePreview() { preview?.isHidden = true }
 
     private func row(_ views: [UIView], height: CGFloat? = nil, equal: Bool = true) -> UIStackView {
         let stack = UIStackView(arrangedSubviews: views)
         stack.axis = .horizontal
-        stack.spacing = 4
+        stack.spacing = 3
         stack.distribution = equal ? .fillEqually : .fill
         if let h = height {
             let constraint = stack.heightAnchor.constraint(equalToConstant: h)
@@ -720,22 +750,29 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func type(_ text: String) {
-        let before = textDocumentProxy.documentContextBeforeInput ?? ""
-        // Standard double-space shortcut, only in ordinary sentence-capitalized fields.
-        if text == " ", textDocumentProxy.autocapitalizationType == .sentences,
-           before.last == " ", before.dropLast().last?.isLetter == true,
-           (textDocumentProxy.selectedText ?? "").isEmpty {
-            textDocumentProxy.deleteBackward()
-            textDocumentProxy.insertText(". ")
+        // For normal letters, insert immediately. Only the optional double-space
+        // shortcut needs a pre-insertion document-context read.
+        if text == " ", textDocumentProxy.autocapitalizationType == .sentences {
+            let before = textDocumentProxy.documentContextBeforeInput ?? ""
+            if before.last == " ", before.dropLast().last?.isLetter == true,
+               (textDocumentProxy.selectedText ?? "").isEmpty {
+                textDocumentProxy.deleteBackward()
+                textDocumentProxy.insertText(". ")
+            } else { textDocumentProxy.insertText(text) }
         } else {
             textDocumentProxy.insertText(text)
         }
         if panel == .keys && !symbols && !capsLock {
             let oldShift = shift
-            applyAutoCapitalization()
+            if text.count == 1, text.first?.isLetter == true {
+                // After a letter the next char normally returns to lower case.
+                shift = textDocumentProxy.autocapitalizationType == .allCharacters
+            } else {
+                applyAutoCapitalization()
+            }
             if oldShift != shift { refreshLetterKeys() }
         }
-        refreshSuggestions()
+        queueSuggestionRefresh()
     }
 
     private func buildKeys() {
@@ -942,7 +979,7 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 dragX += CGFloat(steps) * 6
                 feedback.selectionChanged()
-                refreshSuggestions()
+                queueSuggestionRefresh()
             }
         case .ended, .cancelled, .failed:
             v.backgroundColor = .systemBackground
@@ -975,10 +1012,11 @@ final class KeyboardViewController: UIInputViewController {
     private func deleteCharacter() {
         textDocumentProxy.deleteBackward()
         if panel == .keys && !symbols && !capsLock {
+            let oldShift = shift
             applyAutoCapitalization()
-            refreshLetterKeys()
+            if oldShift != shift { refreshLetterKeys() }
         }
-        refreshSuggestions()
+        queueSuggestionRefresh()
     }
 
     private func stopDeleting() { deleteTimer?.invalidate(); deleteTimer = nil }
