@@ -41,8 +41,6 @@ enum VoiceSpeechEngine {
 
     static func transcribe(file url: URL, model: URL, language: VoiceLanguage,
                            cancellation: Cancellation = Cancellation()) throws -> String {
-        inferenceLock.lock()
-        defer { inferenceLock.unlock() }
         if cancellation.isCancelled { throw Failure.cancelled }
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         guard file.processingFormat.sampleRate == 16000,
@@ -58,6 +56,16 @@ enum VoiceSpeechEngine {
         }
         let count = Int(buffer.frameLength)
         let samples = Array(UnsafeBufferPointer(start: channel, count: count))
+        return try transcribe(samples: samples, model: model, language: language, cancellation: cancellation)
+    }
+
+    static func transcribe(samples: [Float], model: URL, language: VoiceLanguage,
+                           cancellation: Cancellation = Cancellation(), compact: Bool = false) throws -> String {
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+        if cancellation.isCancelled { throw Failure.cancelled }
+        let count = samples.count
+        guard count >= 5600 && count <= 31 * 16000 else { throw Failure.emptyAudio }
         let rms = sqrt(samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(count))
         guard rms.isFinite && rms > 0.001 else { throw Failure.emptyAudio }
 
@@ -66,7 +74,7 @@ enum VoiceSpeechEngine {
         #if os(macOS) || targetEnvironment(simulator)
         contextParams.use_gpu = false
         #else
-        contextParams.use_gpu = true
+        contextParams.use_gpu = !compact
         #endif
         guard let context = model.path.withCString({ whisper_init_from_file_with_params($0, contextParams) }) else {
             throw Failure.loadFailed
@@ -75,7 +83,11 @@ enum VoiceSpeechEngine {
         if cancellation.isCancelled { throw Failure.cancelled }
 
         var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
-        params.n_threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+        params.n_threads = Int32(max(1, min(compact ? 2 : 4, ProcessInfo.processInfo.activeProcessorCount)))
+        if compact {
+            params.audio_ctx = Int32(min(1500, (samples.count + 319) / 320 + 20))
+            params.temperature_inc = 0
+        }
         params.translate = false
         params.no_context = true
         params.no_timestamps = true
