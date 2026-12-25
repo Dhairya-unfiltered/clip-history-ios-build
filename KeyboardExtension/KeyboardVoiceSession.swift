@@ -21,6 +21,9 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var onResult: ((String) -> Void)?
     private var webView: WKWebView?
     private weak var hostContainer: UIView?
+    private weak var voiceStack: UIStackView?
+    private weak var captureSlot: UIView?
+    private weak var warmSlot: UIView?
     private var wasmEngine: KeyboardVoiceWASM?
     private var heartbeat: Timer?
     private var timer: Timer?
@@ -63,12 +66,29 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         guard !microphoneDenied else {
             fail("iOS microphone is denied. Enable ClipHistory in Settings → Privacy & Security → Microphone."); return
         }
+        // Two visible slots inside the reserved panel. Start with only capture;
+        // reveal model preparation after microphone reports started.
+        let stack = UIStackView(frame: container.bounds)
+        stack.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        stack.axis = .vertical
+        stack.distribution = .fillEqually
+        let captureSlot = UIView()
+        let warmSlot = UIView()
+        stack.addArrangedSubview(captureSlot)
+        stack.addArrangedSubview(warmSlot)
+        warmSlot.isHidden = true
+        container.addSubview(stack)
+        self.voiceStack = stack
+        self.captureSlot = captureSlot
+        self.warmSlot = warmSlot
+        stack.layoutIfNeeded()
         let config = WKWebViewConfiguration()
+        config.processPool = WKProcessPool()
         config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.add(WeakVoiceHandler(owner: self), name: "clipVoice")
-        let view = WKWebView(frame: container.bounds, configuration: config)
+        let view = WKWebView(frame: captureSlot.bounds, configuration: config)
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.isOpaque = false
         view.backgroundColor = .clear
@@ -78,7 +98,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         view.isUserInteractionEnabled = false
         view.navigationDelegate = self
         view.uiDelegate = self
-        container.addSubview(view)
+        captureSlot.addSubview(view)
         self.webView = view
         self.initialNavigationAllowed = true
         transition(.starting)
@@ -87,7 +107,16 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self = self, self.id == token else { return }
-            self.fail("Not enough memory for keyboard voice. Use offline Voice in ClipHistory.")
+            // If optional warming caused pressure, drop it and preserve the actual
+            // recording; try a cold model only after Stop.
+            if self.state == .recording, let warm = self.wasmEngine {
+                warm.cancel()
+                self.wasmEngine = nil
+                self.warmSlot?.isHidden = true
+                self.voiceStack?.layoutIfNeeded()
+                return
+            }
+            self.fail("Not enough memory for keyboard voice. Try a shorter recording.")
         }
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
@@ -172,6 +201,10 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         closeWebCapture()
         wasmEngine?.cancel()
         wasmEngine = nil
+        voiceStack?.removeFromSuperview()
+        voiceStack = nil
+        captureSlot = nil
+        warmSlot = nil
         hostContainer = nil
         id = UUID()
         stopping = false
@@ -262,6 +295,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self] _ in
                 if let self = self, self.id == token { self.stop() }
             }
+            startWarming()
         case "pcm":
             guard state == .recording, let encoded = body["data"] as? String,
                   encoded.utf8.count <= 12000,
@@ -290,19 +324,43 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }
     }
 
+    /// Model preparation begins only after the actual microphone reports started.
+    /// If warming fails, the recording continues; there is no forced app switch.
+    private func startWarming() {
+        guard state == .recording, KeyboardVoiceWASM.isBundled, wasmEngine == nil,
+              let panel = warmSlot, panel.window != nil else { return }
+        let token = id
+        let engine = KeyboardVoiceWASM()
+        wasmEngine = engine
+        panel.isHidden = false
+        voiceStack?.layoutIfNeeded()
+        engine.prepare(in: panel, language: language) { [weak self, weak engine] result in
+            guard let self = self, let engine = engine, self.id == token,
+                  self.wasmEngine === engine, self.state == .recording else { return }
+            if case .failure = result {
+                self.wasmEngine = nil
+                self.warmSlot?.isHidden = true
+                self.voiceStack?.layoutIfNeeded()
+            }
+            // On success, keep the context ready while this visible capture remains active.
+        }
+    }
+
     private func process() {
         closeWebCapture()
         stopping = false
         guard frames.count >= 5600 else { fail("No clear speech detected. Try again."); return }
         let utterance = frames
         frames.removeAll(keepingCapacity: false)
-        // Preferred path: WebKit process owns model memory; native keyboard only bridges the bounded PCM.
-        if KeyboardVoiceWASM.isBundled, let panel = hostContainer, panel.window != nil {
+        // Prefer the same prewarmed WebKit model. If warming failed or wasn't available,
+        // start a cold model only now, after all microphone capture has stopped.
+        if KeyboardVoiceWASM.isBundled, let panel = warmSlot, panel.window != nil {
             let token = id
-            let engine = KeyboardVoiceWASM()
-            wasmEngine = engine
+            captureSlot?.isHidden = true
+            panel.isHidden = false
+            voiceStack?.layoutIfNeeded()
             transition(.processing)
-            engine.start(in: panel, samples: utterance, language: language) { [weak self] result in
+            let completion: (Result<String, Error>) -> Void = { [weak self] result in
                 guard let self = self, self.id == token else { return }
                 self.wasmEngine = nil
                 switch result {
@@ -316,6 +374,13 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
                         self.fail(error.localizedDescription)
                     }
                 }
+            }
+            if let engine = wasmEngine {
+                engine.transcribe(samples: utterance, completion: completion)
+            } else {
+                let engine = KeyboardVoiceWASM()
+                wasmEngine = engine
+                engine.start(in: panel, samples: utterance, language: language, completion: completion)
             }
         } else {
             processNative(utterance)
