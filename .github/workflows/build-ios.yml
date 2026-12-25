@@ -23,6 +23,17 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Build offline WebKit engine
+        run: bash scripts/prepare-voice-wasm.sh
+
+      - name: Test WebAssembly engine on synthetic speech
+        run: |
+          say -o /tmp/clipvoice.aiff "Please send the blue report tomorrow."
+          afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/clipvoice.aiff /tmp/clipvoice.wav
+          python3 -c 'import wave; w=wave.open("/tmp/clipvoice.wav","rb"); assert w.getframerate()==16000 and w.getnchannels()==1 and w.getsampwidth()==2; open("/tmp/clipvoice.pcm","wb").write(w.readframes(w.getnframes()))'
+          node Tests/VoiceWASMNodeTest.cjs /tmp/clipvoice.pcm
+          node Tests/VoiceWASMPageTest.cjs /tmp/clipvoice.pcm
+
       - name: Build and package
         run: bash scripts/build-unsigned-ipa.sh
 

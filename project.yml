@@ -70,6 +70,9 @@ targets:
       - path: ClipboardHistoryApp/VoiceSpeechEngine.swift
       - path: VoiceAssets/ggml-tiny-q5_1.bin
         buildPhase: resources
+      - path: VoiceWASMAssets
+        type: folder
+        buildPhase: resources
       - path: KeyboardExtension
         excludes:
           - Info.plist

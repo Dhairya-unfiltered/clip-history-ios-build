@@ -98,6 +98,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        hasDictationKey = true  // Our top-bar microphone replaces the system dictation button.
         view.backgroundColor = .secondarySystemBackground
         let height = view.heightAnchor.constraint(equalToConstant: traitCollection.verticalSizeClass == .compact ? 214 : 282)
         height.priority = UILayoutPriority(999)
@@ -123,6 +124,10 @@ final class KeyboardViewController: UIInputViewController {
             button.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
             button.titleLabel?.adjustsFontSizeToFitWidth = true
             button.titleLabel?.minimumScaleFactor = 0.65
+            button.titleLabel?.numberOfLines = 1
+            button.titleLabel?.lineBreakMode = .byTruncatingTail
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            button.setContentHuggingPriority(.defaultLow, for: .horizontal)
             button.backgroundColor = .tertiarySystemFill
             button.layer.cornerRadius = 7
             button.accessibilityHint = "Complete this word"
@@ -350,13 +355,14 @@ final class KeyboardViewController: UIInputViewController {
         let before = proxy.documentContextBeforeInput
         suggestionBindings = (before?.isEmpty == false ? suggestionEngine.suggestions(
             before: before, after: proxy.documentContextAfterInput,
-            selection: proxy.selectedText) : []).map { SuggestionBinding(word: $0, document: proxy.documentIdentifier) }
+            selection: proxy.selectedText, limit: 3) : []).map { SuggestionBinding(word: $0, document: proxy.documentIdentifier) }
         UIView.performWithoutAnimation {
             for (index, button) in suggestionButtons.enumerated() {
                 let title = suggestionBindings.indices.contains(index) ? suggestionBindings[index].word.title : nil
                 if button.title(for: .normal) != title { button.setTitle(title, for: .normal) }
                 button.isEnabled = title != nil
                 button.isAccessibilityElement = title != nil
+                button.accessibilityLabel = title
                 button.backgroundColor = title == nil ? .clear : .tertiarySystemFill
             }
         }
