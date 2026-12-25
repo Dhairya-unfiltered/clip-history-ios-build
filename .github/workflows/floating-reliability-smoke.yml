@@ -1,0 +1,28 @@
+name: Floating session safety checks
+on:
+  push:
+    branches: [floating-reliability-fix]
+permissions: {contents: read}
+jobs:
+  floating:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify PasteReceiverView is not referenced anywhere else
+        run: |
+          if git grep -n -F 'PasteReceiverView' -- ':!KeyboardExtension/PasteReceiverView.swift'; then
+            echo 'PasteReceiverView still referenced'; exit 1
+          else
+            status=$?
+            test "$status" -eq 1
+            echo 'PASS: PasteReceiverView has no callers or project references'
+          fi
+      - name: Run pure Swift floating batch and real persistence tests
+        run: |
+          swiftc Shared/ClipboardCore.swift KeyboardExtension/HistoryStore.swift ClipboardHistoryApp/FloatingCaptureSession.swift Tests/FloatingCaptureTests.swift -o /tmp/floating-tests
+          /tmp/floating-tests
+      - name: Typecheck actual iOS PiP monitor
+        run: |
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun swiftc -typecheck -target arm64-apple-ios16.4 -sdk "$sdk" Shared/ClipboardCore.swift Shared/UIKitClipboardPort.swift Shared/EmojiCatalog.swift KeyboardExtension/HistoryStore.swift ClipboardHistoryApp/FloatingCaptureSession.swift ClipboardHistoryApp/CaptureMonitor.swift
