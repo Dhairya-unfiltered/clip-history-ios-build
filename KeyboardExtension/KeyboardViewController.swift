@@ -294,7 +294,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func key(_ title: String, icon: String? = nil, special: Bool = false, action: @escaping () -> Void) -> UIButton {
-        let b = UIButton(type: .system)
+        // System buttons fade their titles/images on state and title changes.
+        // Keyboard keys already provide explicit pressed-color, sound and pop-up feedback.
+        let b = UIButton(type: .custom)
+        b.adjustsImageWhenHighlighted = false
         if let icon = icon {
             b.setImage(UIImage(systemName: icon), for: .normal)
             b.accessibilityLabel = title
@@ -442,8 +445,16 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshLetterKeys() {
         guard panel == .keys, !symbols else { return }
-        for (button, c) in letterKeys { button.setTitle(displayCharacter(c), for: .normal) }
-        shiftKeyButton?.setImage(UIImage(systemName: capsLock ? "capslock.fill" : shift ? "shift.fill" : "shift"), for: .normal)
+        // Update existing keys in place, without any title crossfade or implicit animation.
+        UIView.performWithoutAnimation {
+            for (button, c) in letterKeys {
+                let title = displayCharacter(c)
+                if button.title(for: .normal) != title {
+                    button.setTitle(title, for: .normal)
+                }
+            }
+            shiftKeyButton?.setImage(UIImage(systemName: capsLock ? "capslock.fill" : shift ? "shift.fill" : "shift"), for: .normal)
+        }
     }
 
     private func toggleShift() {

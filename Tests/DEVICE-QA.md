@@ -16,6 +16,7 @@ The build runs the actual clipboard engine, history store, snapshot identity log
 | Delete | Swipe a row; select multiple rows, reorder/refresh, then delete | Only chosen identities disappear; other rows untouched |
 | Relaunch | Copy several distinctive clips; close/reopen keyboard and reinstall with same Apple ID + bundle ID | Saved history remains (delete/uninstall may remove it) |
 | Emoji | Search happy, namaste, custom shortcut; tap result | Actual selected emoji inserted; query stays local |
+| Instant case change | Tap Shift repeatedly, type one capital letter, double-tap for Caps Lock, then turn it off | All letter labels and Shift icon change immediately with no fade, while typed case and key pop-up remain correct |
 | Typing | Fast letters after shift, repeated backspace, drag space | No wrong case/duplicate keys; host position movement may be constrained |
 | Floating capture | App off: copy 3 strings; start PiP, copy 4 new strings slowly; return | Only session copies after PiP starts shown. Transfer once, open keyboard before another copy; verify 4 clips |
 | Rapid copying | Copy several items faster than polling interval | Capture may miss overwritten copies; do not promise system-wide listening |
