@@ -1,7 +1,6 @@
 import UIKit
 import WebKit
 import AVFoundation
-import os
 
 /// Experimental, consent-gated WebKit microphone. No remote web content, recording file, or network inference.
 final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
@@ -34,14 +33,10 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var language: VoiceLanguage = .english
     private var frames = [Float]()
     private var stopping = false
-    private var work: Task<Void, Never>?
-    private var cancellation: VoiceSpeechEngine.Cancellation?
     private var initialNavigationAllowed = false
     private var permissionWasRequested = false
     private let host = "cliphistory-voice.invalid"
-    private let maximumFrames = 160000
-    // Advisory, deliberately conservative: quantized weights are not the total working set.
-    private let minimumAvailableMemory = 260 * 1024 * 1024
+    private let maximumFrames = 480000 // 30 seconds at 16 kHz, mono; explicit Stop can finish earlier.
 
     /// Invoke on the main thread in direct response to tapping the keyboard mic.
     /// The provided container must be visible, with room for the consent/recording status.
@@ -57,8 +52,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         self.stopping = false
         self.permissionWasRequested = false
         guard container.window != nil else { fail("Keyboard not visible. Try the mic again."); return }
-        guard Bundle.main.url(forResource: "ggml-tiny-q5_1", withExtension: "bin") != nil else {
-            fail("Keyboard voice model is missing. Reinstall the preview IPA."); return
+        guard KeyboardVoiceWASM.isBundled else {
+            fail("Offline voice model assets missing. Reinstall the full IPA."); return
         }
         // Use the audio recording permission (the same API as the working
         // public WebKit keyboard demo), not camera/capture-session authorization.
@@ -208,10 +203,6 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         hostContainer = nil
         id = UUID()
         stopping = false
-        cancellation?.cancel()
-        work?.cancel()
-        work = nil
-        cancellation = nil
         frames.removeAll(keepingCapacity: false)
         if let observer = memoryObserver { NotificationCenter.default.removeObserver(observer) }
         memoryObserver = nil
@@ -223,8 +214,6 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         heartbeat?.invalidate()
         timer?.invalidate()
         stopTimer?.invalidate()
-        cancellation?.cancel()
-        work?.cancel()
         wasmEngine?.cancel()
         if let observer = memoryObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = interruptionObserver { NotificationCenter.default.removeObserver(observer) }
@@ -292,7 +281,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             timer?.invalidate()
             transition(.recording)
             let token = id
-            timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self] _ in
+            timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
                 if let self = self, self.id == token { self.stop() }
             }
             startWarming()
@@ -367,12 +356,9 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
                 case .success(let text):
                     self.deliver(text)
                 case .failure(let error):
-                    // No forced low-memory allocation. Native fallback only when clearly within budget.
-                    if os_proc_available_memory() >= self.minimumAvailableMemory {
-                        self.processNative(utterance)
-                    } else {
-                        self.fail(error.localizedDescription)
-                    }
+                    // The shared page may use a strictly controlled initialization fallback.
+                    // A rejected/ambiguous result must not trigger another model pass or insert garbage.
+                    self.fail(error.localizedDescription)
                 }
             }
             if let engine = wasmEngine {
@@ -383,7 +369,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
                 engine.start(in: panel, samples: utterance, language: language, completion: completion)
             }
         } else {
-            processNative(utterance)
+            fail("Offline voice model could not open. Tap Retry.")
         }
     }
 
@@ -394,40 +380,6 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         self.onState = nil
         self.onResult = nil
         callback?(text)
-    }
-
-    private func processNative(_ utterance: [Float]) {
-        guard os_proc_available_memory() >= minimumAvailableMemory else {
-            fail("iOS didn't give this keyboard enough memory for local voice. Use ClipHistory's Voice screen."); return
-        }
-        guard let model = Bundle.main.url(forResource: "ggml-tiny-q5_1", withExtension: "bin") else {
-            fail("Keyboard model unavailable. Reinstall the preview."); return
-        }
-        let selectedLanguage = language
-        let token = id
-        let flag = VoiceSpeechEngine.Cancellation()
-        cancellation = flag
-        transition(.processing)
-        work = Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
-                if os_proc_available_memory() < 260 * 1024 * 1024 {
-                    return .failure(VoiceSpeechEngine.Failure.loadFailed)
-                }
-                return Result {
-                    try VoiceSpeechEngine.transcribe(samples: utterance, model: model, language: selectedLanguage,
-                                                     cancellation: flag, compact: true)
-                }
-            }.value
-            guard let self = self, self.id == token else { return }
-            self.cancellation = nil
-            self.work = nil
-            switch result {
-            case .success(let text):
-                self.deliver(text)
-            case .failure(let error):
-                self.fail(error.localizedDescription)
-            }
-        }
     }
 
     private static let localPage = """
@@ -511,8 +463,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
       watch = setInterval(() => {
         if(active === id && performance.now()-beat > 3500) end(id,'cancelled','heartbeat-expired');
       }, 500);
-      hardStop = setTimeout(()=>end(id,'done'),10000);
-      set('Listening • Tap mic to stop'); send(id,'started',null);
+      hardStop = setTimeout(()=>end(id,'done'),30000);
+      set('Listening • Stop anytime (30s max)'); send(id,'started',null);
     } catch(error) {
       // Do not log voice data; surface only the browser error class.
       end(id,'unavailable',String(error?.name || 'UnknownError').slice(0,60));
