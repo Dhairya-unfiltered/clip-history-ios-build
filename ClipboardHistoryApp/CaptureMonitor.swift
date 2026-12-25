@@ -12,6 +12,9 @@ final class CaptureMonitor: NSObject, ObservableObject {
     @Published private(set) var isPossible = false
     @Published private(set) var isStarting = false
     @Published private(set) var errorMessage: String?
+    @Published private(set) var transferPrepared = false
+    private let sessionKey = "floating-capture-session-v2"
+    private let transferKey = "floating-capture-transferred-v2"
     private let store = HistoryStore.shared
     var sharedHistory: Bool { store.usesSharedContainer }
     private var layer: AVSampleBufferDisplayLayer?
@@ -20,12 +23,23 @@ final class CaptureMonitor: NSObject, ObservableObject {
     private var clock: CMTimebase?
     private var captureTimer: Timer?
     private var foreground = false
-    private var lastChange = UserDefaults.standard.object(forKey: "app-last-pasteboard-count") as? Int
+    private var lastChange: Int?
     private var playing = true
 
     override init() {
         super.init()
-        reload()
+        if let data = UserDefaults.standard.data(forKey: sessionKey),
+           let saved = try? JSONDecoder().decode([HistoryItem].self, from: data) {
+            items = saved
+        }
+        transferPrepared = UserDefaults.standard.bool(forKey: transferKey)
+    }
+
+    private func persistSession() {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: sessionKey)
+        }
+        UserDefaults.standard.set(transferPrepared, forKey: transferKey)
     }
 
     func prepare(_ display: AVSampleBufferDisplayLayer) {
@@ -63,8 +77,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
     func setForeground(_ active: Bool) {
         foreground = active
         if active {
-            reload()
-            captureIfChanged()
+            if isActive && playing { captureIfChanged() }
             renderFrame()
         }
         updateTimer()
@@ -134,7 +147,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
         if (foreground || isActive) && captureTimer == nil {
             let timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
                 guard let self = self else { return }
-                if self.foreground || (self.isActive && self.playing) { self.captureIfChanged(); self.reload() }
+                if self.isActive && self.playing { self.captureIfChanged() }
                 if self.foreground || self.isActive { self.renderFrame() }
             }
             RunLoop.main.add(timer, forMode: .common)
@@ -146,55 +159,44 @@ final class CaptureMonitor: NSObject, ObservableObject {
     }
 
     private func captureIfChanged() {
+        // The app is not another clipboard manager: collect only inside an active PiP session.
+        guard isActive, playing, controller?.isPictureInPictureSuspended != true else { return }
         let board = UIPasteboard.general
         let change = board.changeCount
         guard change != lastChange else { return }
         lastChange = change
-        UserDefaults.standard.set(change, forKey: "app-last-pasteboard-count")
-        // The system can refuse or prompt for access. Never use workarounds to bypass that choice.
-        if board.contains(pasteboardTypes: [HistoryStore.transferType]) {
-            if let data = board.data(forPasteboardType: HistoryStore.transferType),
-               let transfer = try? JSONDecoder().decode(HistoryTransfer.self, from: data),
-               transfer.origin == "keyboard" {
-                store.importHistory(transfer.items, deleted: transfer.deletions ?? [:])
-                reload()
-            }
-            return
-        }
-        guard board.hasStrings || board.hasURLs,
+        // Never recapture the local transfer itself or inspect the clipboard before PiP starts.
+        guard !board.contains(pasteboardTypes: [HistoryStore.transferType]),
+              board.hasStrings || board.hasURLs,
               let text = board.string ?? board.url?.absoluteString, !text.isEmpty else { return }
-        store.capture(text)
-        reload()
-    }
-
-    private func reload() {
-        store.reload()
-        if items != store.items { items = store.items }
-    }
-
-    func copy(_ text: String) {
-        UIPasteboard.general.string = text
-        let count = UIPasteboard.general.changeCount
-        lastChange = count
-        UserDefaults.standard.set(count, forKey: "app-last-pasteboard-count")
+        if items.first?.text == text { return }
+        items.removeAll { $0.text == text }
+        items.insert(HistoryItem(id: UUID(), text: text, capturedAt: Date()), at: 0)
+        transferPrepared = false
+        persistSession()
     }
 
     func remove(_ ids: Set<UUID>) {
-        store.remove(ids: ids)
-        reload()
+        items.removeAll { ids.contains($0.id) }
+        persistSession()
     }
 
     func exportToKeyboard() {
         EmojiAliases.shared.reload()
-        let transfer = HistoryTransfer(items: items, emojiAliases: EmojiAliases.shared.values, origin: "app", deletions: store.deletionRecords)
-        guard let data = try? JSONEncoder().encode(transfer) else { return }
-        let board = UIPasteboard.general
-        var entry: [String: Any] = [HistoryStore.transferType: data]
-        if let first = items.first { entry[UTType.utf8PlainText.identifier] = first.text }
-        board.setItems([entry], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)])
-        let count = board.changeCount
-        lastChange = count
-        UserDefaults.standard.set(count, forKey: "app-last-pasteboard-count")
+        if sharedHistory {
+            store.importHistory(items)
+        } else {
+            let transfer = HistoryTransfer(items: items, emojiAliases: EmojiAliases.shared.values, origin: "app", deletions: nil)
+            guard let data = try? JSONEncoder().encode(transfer) else { return }
+            let board = UIPasteboard.general
+            var entry: [String: Any] = [HistoryStore.transferType: data]
+            // Keep the last ordinary copied text available for ordinary Paste.
+            if let first = items.first { entry[UTType.utf8PlainText.identifier] = first.text }
+            board.setItems([entry], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)])
+            lastChange = board.changeCount
+        }
+        if !items.isEmpty { transferPrepared = true }
+        persistSession()
     }
 
     private func renderFrame() {
@@ -208,15 +210,15 @@ final class CaptureMonitor: NSObject, ObservableObject {
         let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { context in
             UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1).setFill()
             context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            let icon = UIImage(systemName: "doc.on.clipboard", withConfiguration: UIImage.SymbolConfiguration(pointSize: 50, weight: .medium))?.withTintColor(.white, renderingMode: .alwaysOriginal)
+            let icon = UIImage(systemName: "keyboard", withConfiguration: UIImage.SymbolConfiguration(pointSize: 50, weight: .medium))?.withTintColor(.white, renderingMode: .alwaysOriginal)
             icon?.draw(in: CGRect(x: 215, y: 33, width: 50, height: 58))
             let style = NSMutableParagraphStyle()
             style.alignment = .center
-            let title: NSString = "Clip History"
+            let title: NSString = "ClipHistory"
             title.draw(in: CGRect(x: 0, y: 105, width: width, height: 43), withAttributes: [.font: UIFont.systemFont(ofSize: 34, weight: .semibold), .foregroundColor: UIColor.white, .paragraphStyle: style])
-            let subtitle = "\(items.count) saved" as NSString
+            let subtitle = "\(items.count) captured" as NSString
             subtitle.draw(in: CGRect(x: 0, y: 157, width: width, height: 40), withAttributes: [.font: UIFont.systemFont(ofSize: 25, weight: .medium), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
-            let footer: NSString = playing ? "Floating clipboard" : "Paused"
+            let footer: NSString = playing && isActive ? "Capturing" : "Floating capture"
             footer.draw(in: CGRect(x: 0, y: 209, width: width, height: 35), withAttributes: [.font: UIFont.systemFont(ofSize: 20), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
         }
         var pixel: CVPixelBuffer?
@@ -255,10 +257,18 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         isStarting = false
         errorMessage = nil
+        // A completed prior batch is retained until the next actual session starts.
+        if transferPrepared {
+            items.removeAll()
+            transferPrepared = false
+            persistSession()
+        }
+        lastChange = UIPasteboard.general.changeCount
         isActive = true
         updateTimer()
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        if isActive && playing { captureIfChanged() }
         isStarting = false
         isActive = false
         playing = true
@@ -271,6 +281,7 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
         finishStartFailure(error.localizedDescription)
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        if playing && !self.playing { lastChange = UIPasteboard.general.changeCount }
         self.playing = playing
         pictureInPictureController.invalidatePlaybackState()
     }

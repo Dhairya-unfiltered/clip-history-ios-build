@@ -4,199 +4,185 @@ import UIKit
 struct ContentView: View {
     @StateObject private var monitor = CaptureMonitor()
     @Environment(\.scenePhase) private var scenePhase
-    @State private var query = ""
-    @State private var selecting = false
-    @State private var selected = Set<UUID>()
-    @State private var settings = false
+    @State private var preferences = false
     @State private var showEmojiShortcuts = false
-    @State private var showTransferHelp = false
-
-    private var visible: [HistoryItem] {
-        query.isEmpty ? monitor.items : monitor.items.filter { $0.text.localizedCaseInsensitiveContains(query) }
-    }
+    @State private var confirmSend = false
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                captureHeader
-                if visible.isEmpty {
-                    Spacer()
-                    VStack(spacing: 10) {
-                        Image(systemName: query.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
-                            .font(.system(size: 36, weight: .light))
-                            .foregroundStyle(.secondary)
-                        Text(query.isEmpty ? "Nothing copied yet" : "No matches")
-                            .font(.headline)
-                        Text(query.isEmpty ? "Copy text or links to start your collection." : "Try another search.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    captureCard
+                    if monitor.isActive || (!monitor.items.isEmpty && !monitor.transferPrepared) {
+                        batch
+                    } else if monitor.transferPrepared {
+                        transferred
                     }
-                    .padding(24)
-                    .multilineTextAlignment(.center)
-                    Spacer()
-                } else {
-                    List {
-                        ForEach(visible) { clip in
-                            Button {
-                                if selecting {
-                                    if selected.contains(clip.id) { selected.remove(clip.id) } else { selected.insert(clip.id) }
-                                } else {
-                                    monitor.copy(clip.text)
-                                }
-                            } label: {
-                                HStack(alignment: .top, spacing: 12) {
-                                    if selecting {
-                                        Image(systemName: selected.contains(clip.id) ? "checkmark.circle.fill" : "circle")
-                                            .font(.title3)
-                                            .foregroundStyle(selected.contains(clip.id) ? Color.accentColor : Color.secondary)
-                                    } else {
-                                        Image(systemName: clip.text.hasPrefix("https://") || clip.text.hasPrefix("http://") ? "link" : "text.alignleft")
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 22)
-                                    }
-                                    Text(clip.text)
-                                        .foregroundStyle(.primary)
-                                        .font(.body)
-                                        .lineLimit(3)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .padding(.vertical, 6)
-                                .contentShape(Rectangle())
+                    Button {
+                        showEmojiShortcuts = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "face.smiling")
+                                .font(.system(size: 24, weight: .medium))
+                                .frame(width: 32)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Emoji shortcuts").font(.headline)
+                                Text("Personalize emoji search").font(.subheadline).foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) { monitor.remove([clip.id]) } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
                         }
+                        .foregroundStyle(.primary)
+                        .padding(16)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
                     }
-                    .listStyle(.plain)
+                    .buttonStyle(.plain)
                 }
-                if selecting { selectionBar }
+                .padding(20)
             }
-            .background(Color(uiColor: .systemBackground))
-            .navigationTitle("Clipboard")
-            .searchable(text: $query, prompt: "Search clips")
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("ClipHistory")
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button { settings = true } label: { Image(systemName: "gearshape") }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { preferences = true } label: { Image(systemName: "gearshape") }
                         .accessibilityLabel("Settings")
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showEmojiShortcuts = true } label: { Image(systemName: "face.smiling") }
-                        .accessibilityLabel("Emoji shortcuts")
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(selecting ? "Done" : "Select") {
-                        selecting.toggle()
-                        selected.removeAll()
-                    }
-                    .disabled(monitor.items.isEmpty && !selecting)
-                }
             }
-            .sheet(isPresented: $settings) { settingsSheet }
-            .sheet(isPresented: $showEmojiShortcuts) { EmojiShortcutView(sharedHistory: monitor.sharedHistory, transfer: monitor.exportToKeyboard) }
-            .alert("Send clips to keyboard", isPresented: $showTransferHelp) {
-                Button("Send", action: monitor.exportToKeyboard)
+            .sheet(isPresented: $showEmojiShortcuts) {
+                EmojiShortcutView(sharedHistory: monitor.sharedHistory, transfer: monitor.exportToKeyboard)
+            }
+            .sheet(isPresented: $preferences) { settings }
+            .alert("Send captured clips?", isPresented: $confirmSend) {
+                Button("Send") { monitor.exportToKeyboard() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This replaces your current system clipboard with a transfer of your saved clips and emoji shortcuts. Open the Clip History keyboard to import them.")
+                Text("Open the ClipHistory keyboard before copying anything else to import the prepared local transfer.")
             }
             .onAppear { monitor.setForeground(scenePhase == .active) }
             .onChange(of: scenePhase) { phase in monitor.setForeground(phase == .active) }
-            .onChange(of: monitor.items) { items in selected.formIntersection(Set(items.map(\.id))) }
         }
     }
 
-    private var captureHeader: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 14) {
-                PiPPreview(monitor: monitor)
-                    .frame(width: 100, height: 58)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Floating capture").font(.headline)
-                    Text(monitor.isStarting ? "Starting…" : monitor.isActive ? "On" : "Off")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    monitor.togglePiP()
-                } label: {
-                    Image(systemName: monitor.isActive ? "pip.exit" : "pip.enter")
-                        .font(.system(size: 23, weight: .medium))
-                        .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.bordered)
-                .disabled(monitor.isStarting)
-                .accessibilityLabel(monitor.isActive ? "Stop floating capture" : "Start floating capture")
-            }
-            if let message = monitor.errorMessage {
-                Text(message).font(.caption).foregroundStyle(.secondary)
-            }
+    private var captureCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("\(monitor.items.count) saved")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                Label("Floating capture", systemImage: "pip")
+                    .font(.title2.weight(.semibold))
                 Spacer()
-                if !monitor.sharedHistory {
-                    Button("Send to keyboard") { showTransferHelp = true }
-                        .font(.caption.weight(.medium))
+                Text(monitor.isStarting ? "Starting" : monitor.isActive ? "On" : "Off")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .foregroundStyle(monitor.isActive ? Color.green : Color.secondary)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            }
+            PiPPreview(monitor: monitor)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .background(Color(red: 0.10, green: 0.12, blue: 0.16), in: RoundedRectangle(cornerRadius: 13))
+                .clipShape(RoundedRectangle(cornerRadius: 13))
+                .accessibilityHidden(true)
+            Text("Start the floating window, then copy text or links in other apps. Return here to send that batch to your keyboard.")
+                .font(.subheadline).foregroundStyle(.secondary)
+            Button {
+                monitor.togglePiP()
+            } label: {
+                Label(monitor.isStarting ? "Starting…" : monitor.isActive ? "Stop capture" : "Start floating capture",
+                      systemImage: monitor.isActive ? "pip.exit" : "pip.enter")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(monitor.isStarting)
+            if let message = monitor.errorMessage {
+                Text(message).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .padding(17)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    private var batch: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Captured this session").font(.headline)
+                Spacer()
+                Text("\(monitor.items.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if monitor.items.isEmpty {
+                Text("Copy something while the floating window is active.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(monitor.items) { clip in
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: clip.text.hasPrefix("http") ? "link" : "text.alignleft")
+                                .foregroundStyle(.secondary)
+                            Text(clip.text)
+                                .lineLimit(3)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button(role: .destructive) { monitor.remove([clip.id]) } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove captured clip")
+                        }
+                        .padding(.vertical, 11)
+                        if clip.id != monitor.items.last?.id { Divider() }
+                    }
                 }
+                Button {
+                    if monitor.sharedHistory { monitor.exportToKeyboard() } else { confirmSend = true }
+                } label: {
+                    Label("Send to keyboard", systemImage: "arrow.down.to.line")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(16)
-        .background(Color(uiColor: .secondarySystemBackground))
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
     }
 
-    private var selectionBar: some View {
-        HStack {
-            Button(selected.count == visible.count ? "Deselect all" : "Select all") {
-                selected = selected.count == visible.count ? [] : Set(visible.map(\.id))
-            }
-            Spacer()
-            if !selected.isEmpty {
-                Button {
-                    let all = monitor.items.filter { selected.contains($0.id) }.reversed().map(\.text).joined(separator: "\n")
-                    monitor.copy(all)
-                    selecting = false
-                    selected.removeAll()
-                } label: { Label("Copy", systemImage: "doc.on.doc") }
-                Button(role: .destructive) {
-                    monitor.remove(selected)
-                    selecting = false
-                    selected.removeAll()
-                } label: { Label("Delete (\(selected.count))", systemImage: "trash") }
+    private var transferred: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(monitor.sharedHistory ? "Sent to your keyboard" : "Transfer ready", systemImage: "checkmark.circle.fill")
+                .font(.headline)
+                .foregroundStyle(.green)
+            Text(monitor.sharedHistory ? "Your captured batch is in keyboard history." : "Open the ClipHistory keyboard to import the batch before copying anything else.")
+                .font(.subheadline).foregroundStyle(.secondary)
+            if !monitor.sharedHistory {
+                Button("Send again") { confirmSend = true }
+                    .font(.subheadline.weight(.medium))
             }
         }
-        .padding()
-        .background(.bar)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
     }
 
-    private var settingsSheet: some View {
+    private var settings: some View {
         NavigationStack {
             List {
                 Section("Keyboard") {
                     Button("Open iPhone Settings") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
-                    Text("Add Clip History in General → Keyboard → Keyboards and turn on Allow Full Access. The system globe key switches between keyboards.")
+                    Text("Add ClipHistory under General → Keyboard → Keyboards and enable Allow Full Access to capture copied text and paste using the keyboard.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Privacy") {
                     Label("On-device storage", systemImage: "lock")
-                    Text("No account, analytics or cloud sync. iOS may ask before reading copied text. Floating capture only checks new clipboard content while iOS permits it and cannot recover overwritten clips.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Text(monitor.sharedHistory ? "Shared app and keyboard history is enabled." : "This signing profile has separate app and keyboard storage. Send to keyboard transfers the app history; the keyboard's floating capture menu can send its history back. Reopen the other side to import.")
+                    Text("The main app captures only while floating capture is active. Full clipboard history lives in the keyboard. iOS may request clipboard permission and can restrict background capture; overwritten text cannot be recovered.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { settings = false } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { preferences = false } } }
         }
     }
 }

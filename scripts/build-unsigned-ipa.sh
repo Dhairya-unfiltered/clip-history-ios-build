@@ -11,6 +11,7 @@ IPA_PATH="$BUILD_DIR/ClipboardHistory-unsigned.ipa"
 cd "$ROOT_DIR"
 
 rm -rf "$BUILD_DIR"
+swift scripts/generate-app-icon.swift ClipboardHistoryApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png
 xcodegen generate --spec "$ROOT_DIR/project.yml"
 
 xcodebuild \
@@ -28,6 +29,7 @@ xcodebuild \
 test -d "$APP_PATH"
 test -d "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex"
 test -s "$APP_PATH/EmojiCatalog.json"
+test -s "$APP_PATH/Assets.car"
 test -s "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/EmojiCatalog.json"
 
 rm -rf "$IPA_STAGE"
