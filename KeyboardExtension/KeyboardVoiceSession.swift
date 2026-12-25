@@ -17,7 +17,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         state == .starting || state == .recording || state == .processing
     }
     private var onState: ((State) -> Void)?
-    private var onResult: ((String) -> Void)?
+    private var onResult: ((VoiceRecognitionResult) -> Void)?
     private var webView: WKWebView?
     private weak var hostContainer: UIView?
     private weak var voiceStack: UIStackView?
@@ -41,7 +41,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     /// Invoke on the main thread in direct response to tapping the keyboard mic.
     /// The provided container must be visible, with room for the consent/recording status.
     func start(in container: UIView, language: VoiceLanguage,
-               onState: @escaping (State) -> Void, onResult: @escaping (String) -> Void) {
+               onState: @escaping (State) -> Void, onResult: @escaping (VoiceRecognitionResult) -> Void) {
         guard !busy else { return }
         self.onState = onState
         self.onResult = onResult
@@ -349,15 +349,14 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             panel.isHidden = false
             voiceStack?.layoutIfNeeded()
             transition(.processing)
-            let completion: (Result<String, Error>) -> Void = { [weak self] result in
+            let completion: (Result<VoiceRecognitionResult, Error>) -> Void = { [weak self] result in
                 guard let self = self, self.id == token else { return }
                 self.wasmEngine = nil
                 switch result {
-                case .success(let text):
-                    self.deliver(text)
+                case .success(let recognition):
+                    self.deliver(recognition)
                 case .failure(let error):
-                    // The shared page may use a strictly controlled initialization fallback.
-                    // A rejected/ambiguous result must not trigger another model pass or insert garbage.
+                    // Empty audio or engine failure is an error, not an uncertain transcription.
                     self.fail(error.localizedDescription)
                 }
             }
@@ -373,7 +372,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }
     }
 
-    private func deliver(_ text: String) {
+    private func deliver(_ text: VoiceRecognitionResult) {
         let callback = self.onResult
         self.dispose()
         self.transition(.idle)
