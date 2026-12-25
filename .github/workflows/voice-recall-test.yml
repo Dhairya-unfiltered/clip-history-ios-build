@@ -1,0 +1,125 @@
+name: Verify offline voice recall
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - voice-recall-fix
+permissions:
+  contents: read
+jobs:
+  voice:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify real local inference and Apple WebKit
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark
+          brew install espeak-ng || command -v espeak-ng
+          espeak-ng -v hi -s 145 -w benchmark/hi1.wav "कल मैं"
+          espeak-ng -v en -s 145 -w benchmark/en1.wav "office meeting"
+          espeak-ng -v hi -s 145 -w benchmark/hi2.wav "के लिए आऊंगा।"
+          espeak-ng -v gu -s 145 -w benchmark/gu1.wav "કાલે હું"
+          espeak-ng -v gu -s 145 -w benchmark/gu2.wav "માટે આવીશ."
+          espeak-ng -v en -s 145 -w benchmark/en2.wav "Please send the blue report tomorrow."
+          for f in benchmark/{hi1,hi2,gu1,gu2,en1,en2}.wav; do afconvert -f WAVE -d LEI16@16000 -c 1 "$f" "${f%.wav}-16.wav"; done
+          python3 - <<'PY'
+          import wave, pathlib
+          from array import array
+          p=pathlib.Path('benchmark')
+          def samples(name):
+              with wave.open(str(p/(name+'-16.wav')),'rb') as f:
+                  assert f.getframerate()==16000 and f.getnchannels()==1 and f.getsampwidth()==2
+                  raw=f.readframes(f.getnframes())
+              a=array('h',raw)
+              active=[i for i,x in enumerate(a) if abs(x)>220]
+              if active:
+                  a=a[max(0,active[0]-800):min(len(a),active[-1]+1200)]
+              return a.tobytes()
+          def write(name, parts, ref):
+              raw=(b'\0\0'*1800).join(samples(part) for part in parts)
+              with wave.open(str(p/(name+'.wav')),'wb') as f:
+                  f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000); f.writeframes(raw)
+              (p/(name+'.pcm')).write_bytes(raw)
+              (p/(name+'.txt')).write_text(ref)
+          write('mixed-hi',['hi1','en1','hi2'],'कल मैं office meeting के लिए आऊंगा')
+          write('mixed-gu',['gu1','en1','gu2'],'કાલે હું office meeting માટે આવીશ')
+          write('english',['en2'],'Please send the blue report tomorrow.')
+          PY
+          # Additional real conversational Gujarati and Hindi, where HF's public viewer serves it.
+          # CC BY 4.0, Sarvam AI Indic DiarBench, test subset. No recordings are shipped.
+          python3 - <<'PY'
+          import urllib.request,urllib.parse,json,pathlib,subprocess,wave,re
+          p=pathlib.Path('benchmark')
+          def fetch(uri,limit,timeout=15):
+              req=urllib.request.Request(uri,headers={'User-Agent':'ClipHistory-offline-evaluation/1.0'})
+              with urllib.request.urlopen(req,timeout=timeout) as r:
+                  data=r.read(limit+1)
+                  if len(data)>limit:raise RuntimeError('download exceeds benchmark cap')
+                  return data
+          for lang in ['Gujarati','Hindi']:
+              for offset in [0,1,2,3]:
+                  try:
+                      url='https://datasets-server.huggingface.co/rows?'+urllib.parse.urlencode({'dataset':'sarvamai/indic-diarbench','config':lang,'split':'test','offset':offset,'length':1})
+                      row=json.loads(fetch(url,2*1024*1024))['rows'][0]['row']
+                      ann=row['annotated_transcript']
+                      acceptable=[]
+                      for x in ann:
+                          t=x.get('transcript','')
+                          a,b=float(x['start_time']),float(x['end_time'])
+                          if not (3 <= b-a <= 9) or len(t.split())<8 or not re.search(r'\([A-Za-z][A-Za-z ]+\)',t) or '<' in t: continue
+                          overlap=sum(max(0,min(b,float(y['end_time']))-max(a,float(y['start_time']))) for y in ann if y is not x)
+                          acceptable.append((overlap,a,b,t))
+                      if not acceptable: raise RuntimeError('no bounded code-mixed utterance in row0')
+                      ov,a,b,t=min(acceptable)
+                      if ov>0.5: raise RuntimeError('selected utterance has too much overlapping speech')
+                      name='real-'+('gu' if lang=='Gujarati' else 'hi')+str(offset)
+                      raw=p/(name+'-full')
+                      raw.write_bytes(fetch(row['audio'][0]['src'],20*1024*1024,22))
+                      temp=p/(name+'-full.wav')
+                      subprocess.run(['afconvert','-f','WAVE','-d','LEI16@16000','-c','1',str(raw),str(temp)],check=True)
+                      with wave.open(str(temp),'rb') as f:
+                          f.setpos(int(a*16000)); pcm=f.readframes(int((b-a)*16000))
+                      with wave.open(str(p/(name+'.wav')),'wb') as f:
+                          f.setnchannels(1);f.setsampwidth(2);f.setframerate(16000);f.writeframes(pcm)
+                      (p/(name+'.pcm')).write_bytes(pcm)
+                      # The annotation includes English gloss in parentheses for loanwords.
+                      # Keep source annotation exact for interpretation; no fabricated reference.
+                      (p/(name+'.txt')).write_text(t)
+                      print('REAL SOURCE sarvamai/indic-diarbench CC-BY-4.0',lang,row.get('sample_id'),a,b,'overlap',ov,'reference',t)
+                  except Exception as e: print('Natural sample not available:',lang,offset,type(e).__name__,str(e)[:160])
+          # MonsoonASR En-IN has genuine Indian-accent conversational English.
+          # Read only transcript and audio; no demographics are used or logged.
+          for offset in [0,2,3,4]:
+              try:
+                  url='https://datasets-server.huggingface.co/rows?'+urllib.parse.urlencode({'dataset':'VoiceArena/MonsoonASR-Open-ASR-leaderboard-en-IN','config':'default','split':'test','offset':offset,'length':1})
+                  row=json.loads(fetch(url,2*1024*1024))['rows'][0]['row']
+                  name='real-en'+str(offset)
+                  raw=p/(name+'-audio')
+                  raw.write_bytes(fetch(row['audio'][0]['src'],4*1024*1024,20))
+                  af=p/(name+'.wav')
+                  subprocess.run(['afconvert','-f','WAVE','-d','LEI16@16000','-c','1',str(raw),str(af)],check=True)
+                  with wave.open(str(af),'rb') as f:
+                      pcm=f.readframes(f.getnframes())
+                  (p/(name+'.pcm')).write_bytes(pcm)
+                  (p/(name+'.txt')).write_text(row['text'])
+                  print('REAL SOURCE VoiceArena/MonsoonASR-Open-ASR-leaderboard-en-IN CC-BY-4.0',offset,'reference',row['text'])
+              except Exception as e: print('Natural Indian English unavailable:',offset,type(e).__name__,str(e)[:160])
+          PY
+          say -o benchmark/english-long.aiff "I walked to the office this morning and met our team. We discussed the next release and agreed to test the new keyboard with a few sentences. Please send the report tomorrow."
+          afconvert -f WAVE -d LEI16@16000 -c 1 benchmark/english-long.aiff benchmark/english-long.wav
+          python3 - <<'PY'
+          import wave,pathlib
+          p=pathlib.Path("benchmark")
+          with wave.open(str(p/"english-long.wav"),"rb") as f:
+              (p/"english-long.pcm").write_bytes(f.readframes(f.getnframes()))
+          (p/"silence.pcm").write_bytes(bytes(32000))
+          PY
+          bash scripts/prepare-shruti-assets.sh
+          node Tests/ShrutiPageTest.cjs benchmark
+          swiftc -framework AppKit -framework WebKit Tests/ShrutiWebKitSmoke.swift -o benchmark/shruti-webkit
+          benchmark/shruti-webkit benchmark/english.pcm
+          benchmark/shruti-webkit benchmark/mixed-gu.pcm review
+          benchmark/shruti-webkit benchmark/english-long.pcm paragraph
+          benchmark/shruti-webkit benchmark/silence.pcm silence
