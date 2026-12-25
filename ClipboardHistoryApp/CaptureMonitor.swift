@@ -137,7 +137,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
             requiresBatchAction = true
             return
         }
-        if let problem = committedBatch.limitProblem {
+        if let problem = committedBatch.persistedLimitProblem {
             errorMessage = problem.localizedDescription + " Previous clips are kept."
             requiresBatchAction = true
             return
@@ -250,8 +250,9 @@ final class CaptureMonitor: NSObject, ObservableObject {
             // An older oversized batch may be reduced gradually. Explicit removal is
             // allowed within the hard recovery ceiling even if it is still over normal limits.
             try commit(next, allowRecovery: true)
-            requiresBatchAction = next.limitProblem != nil
-            errorMessage = next.limitProblem.map { _ in "Previous batch is still over the floating limit. Remove more clips." }
+            let problem = next.persistedLimitProblem
+            requiresBatchAction = problem != nil
+            errorMessage = problem.map { _ in "Previous batch is still over the floating limit. Remove more clips." }
             renderFrame()
         } catch {
             pauseForBatchAction("Could not remove clips safely. Previous clips are kept.")
@@ -263,7 +264,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
             errorMessage = "Saved floating batch could not be read. Retry reading or explicitly clear it."
             return
         }
-        if let problem = committedBatch.limitProblem {
+        if let problem = committedBatch.persistedLimitProblem {
             errorMessage = problem.localizedDescription + " Previous clips are kept."
             requiresBatchAction = true
             return
@@ -396,7 +397,7 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
         if playing && !self.playing {
-            if hasUnreadableSession || committedBatch.limitProblem != nil {
+            if hasUnreadableSession || committedBatch.persistedLimitProblem != nil {
                 pauseForBatchAction("Remove or explicitly clear the saved batch before resuming.")
                 return
             }
