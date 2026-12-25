@@ -24,7 +24,7 @@ EMSCRIPTEN_KEEPALIVE int clip_prepare() {
 }
 EMSCRIPTEN_KEEPALIVE int clip_transcribe(const int16_t *input, int count, const char *lang) {
     result.clear(); error_message.clear();
-    if (!input || count < 5600 || count > 160000 || !lang) {
+    if (!input || count < 5600 || count > 480000 || !lang) {
         error_message = "No clear speech detected."; return -1;
     }
     std::string language(lang);

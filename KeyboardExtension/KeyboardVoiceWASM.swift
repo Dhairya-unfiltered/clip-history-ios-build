@@ -10,15 +10,33 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
     }
 
     private static var pageURL: URL? {
-        let page = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "VoiceWASMAssets")
-        guard let page = page else { return nil }
-        let folder = page.deletingLastPathComponent()
-        for name in ["clip-voice.js", "clip-model.js", "infer.js"] {
-            guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) else { return nil }
+        // A single signed assets folder lives inside the keyboard .appex. The
+        // containing app can load those same bundled resources read-only, avoiding
+        // a second 60 MB model copy. Inside the extension, Bundle.main already is
+        // the extension bundle.
+        let direct = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "VoiceWASMAssets")
+        let embedded = Bundle.main.builtInPlugInsURL?
+            .appendingPathComponent("ClipboardHistoryKeyboard.appex", isDirectory: true)
+            .appendingPathComponent("VoiceWASMAssets", isDirectory: true)
+            .appendingPathComponent("index.html")
+        for page in [direct, embedded].compactMap({ $0 }) {
+            let folder = page.deletingLastPathComponent()
+            func contains(_ names: [String]) -> Bool {
+                names.allSatisfy { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
+            }
+            let primary = contains(["needle.js", "shruti-wasm-bytes.js", "shruti-hi-bytes.js", "shruti-gu-bytes.js", "shruti.js"])
+            let legacy = contains(["clip-voice.js", "clip-model.js", "infer.js"])
+            if FileManager.default.fileExists(atPath: page.path), primary || legacy { return page }
         }
-        return page
+        return nil
     }
     static var isBundled: Bool { pageURL != nil }
+
+    private let maximumFrames: Int
+    init(maximumFrames: Int = 480000) {
+        self.maximumFrames = max(5600, min(480000, maximumFrames))
+        super.init()
+    }
 
     private var view: WKWebView?
     private var token = UUID()
@@ -79,13 +97,13 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// The user has stopped the microphone. If model preparation is still in flight,
     /// queue this bounded PCM until the same context is ready; never start a second model load.
     func transcribe(samples: [Float], completion: @escaping (Result<String, Error>) -> Void) {
-        guard view != nil, callback == nil, samples.count >= 5600, samples.count <= 160000 else {
+        guard view != nil, callback == nil, samples.count >= 5600, samples.count <= maximumFrames else {
             cancel()
             completion(.failure(Failure(message: "Local keyboard voice isn't available or no clear speech.")))
             return
         }
         callback = completion
-        // Never place the model in native memory; only a bounded ≤320 KB PCM buffer crosses.
+        // Never place the model in native memory; only a bounded ≤960KB PCM buffer crosses.
         var bytes = Data(capacity: samples.count * 2)
         for frame in samples {
             let clipped = frame.isFinite ? min(32767, max(-32768, (frame * 32768).rounded())) : 0
@@ -227,7 +245,28 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
                 finish(result)
             }
         } else if type == "error" {
-            fail("Offline voice could not finish. Try again.")
+            // Only preserve known short human-facing messages from our signed local
+            // page. Never expose raw engine errors, audio, or arbitrary JS strings.
+            let allowed: Set<String> = [
+                "No clear speech detected.",
+                "No clear speech detected. Try again.",
+                "Could not confidently recognize the language. Try speaking again.",
+                "Speech was unclear or incomplete. Try speaking again.",
+                "Offline voice models could not load.",
+                "Offline voice failed.",
+                "Offline model asset missing.",
+                "Offline model asset invalid.",
+                "Offline model asset incomplete.",
+                "Offline language model not bundled.",
+                "Offline inference engine not bundled.",
+                "Not enough memory for offline voice.",
+                "Not enough memory to transcribe.",
+                "Offline speech model unavailable.",
+                "Offline voice fallback unavailable.",
+                "Please try a shorter recording."
+            ]
+            let value = event["text"] as? String ?? ""
+            fail(allowed.contains(value) ? value : "Offline voice failed. Tap Retry.")
         }
     }
 }

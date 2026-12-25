@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
 @MainActor
 final class VoiceRecorder: ObservableObject {
@@ -8,55 +9,51 @@ final class VoiceRecorder: ObservableObject {
     @Published private(set) var processing = false
     @Published private(set) var requestingPermission = false
     @Published private(set) var status = "Ready"
+
+    private let webVoice = KeyboardVoiceWASM(maximumFrames: 480000)
+    private weak var surface: UIView?
+    private var warmStarted = false
     private var recorder: AVAudioRecorder?
     private var recordingURL: URL?
+    private var processingURL: URL?
     private var timer: Timer?
     private var work: Task<Void, Never>?
-    private var cancellation: VoiceSpeechEngine.Cancellation?
     private var generation = UUID()
-    private var warmWork: Task<Void, Never>?
-    private var warmCancellation: VoiceSpeechEngine.Cancellation?
 
     var busy: Bool { recording || processing || requestingPermission }
-    var hasModel: Bool { Bundle.main.url(forResource: "ggml-small-q5_1", withExtension: "bin") != nil }
+    var hasModel: Bool { KeyboardVoiceWASM.isBundled && VoiceLanguage(rawValue: "auto") != nil }
 
-    // Model I/O happens off the UI thread, while this view is open. Successful
-    // prewarm eliminates loading the model from the post-recording wait.
-    func prewarm() {
-        guard warmWork == nil,
-              let model = Bundle.main.url(forResource: "ggml-small-q5_1", withExtension: "bin") else { return }
-        let flag = VoiceSpeechEngine.Cancellation()
-        warmCancellation = flag
-        warmWork = Task { 
-            await Task.detached(priority: .userInitiated) {
-                try? VoiceSpeechEngine.prewarm(model: model, cancellation: flag)
-            }.value
-        }
+    func attachSurface(_ view: UIView) {
+        surface = view
     }
 
-    func releaseModel() {
-        warmCancellation?.cancel()
-        warmWork?.cancel()
-        warmCancellation = nil
-        warmWork = nil
-        Task.detached(priority: .utility) { VoiceSpeechEngine.releaseWarmModel() }
+    func detachSurface(_ view: UIView) {
+        if surface === view {
+            cancel()
+            surface = nil
+        }
     }
 
     func start() {
         guard !busy else { return }
-        guard hasModel else { status = "Offline model missing. Reinstall the full IPA."; return }
-        prewarm()
+        guard hasModel else { status = "Offline voice assets missing. Reinstall the full IPA."; return }
+        guard surface?.window != nil else { status = "Voice panel not ready. Tap Record again."; return }
         requestingPermission = true
         status = "Checking microphone permission…"
         generation = UUID()
         let token = generation
-        AVAudioSession.sharedInstance().requestRecordPermission { allowed in
+        let answer: (Bool) -> Void = { allowed in
             Task { @MainActor [weak self] in
                 guard let self = self, self.generation == token else { return }
                 self.requestingPermission = false
                 if allowed { self.beginRecording() }
-                else { self.status = "Allow microphone access in Settings → Privacy & Security → Microphone." }
+                else { self.status = "Enable ClipHistory in Settings → Privacy & Security → Microphone." }
             }
+        }
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission(completionHandler: answer)
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission(answer)
         }
     }
 
@@ -75,21 +72,43 @@ final class VoiceRecorder: ObservableObject {
                 AVLinearPCMIsFloatKey: false,
                 AVLinearPCMIsBigEndianKey: false
             ])
-            guard capture.prepareToRecord() else { throw VoiceSpeechEngine.Failure.unreadableAudio }
+            guard capture.prepareToRecord() else { throw RecordingError.unreadable }
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-            guard capture.record() else { throw VoiceSpeechEngine.Failure.unreadableAudio }
+            // Enforce the engine's 30-second batch limit even if the UI timer fires late.
+            guard capture.record(forDuration: 30) else { throw RecordingError.unreadable }
             recorder = capture
             recording = true
             transcript = ""
-            status = "Listening… (up to 30 seconds)"
+            status = "Listening… Tap Stop when finished."
             timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
                 Task { @MainActor in self?.stop() }
+            }
+            let token = generation
+            // Show model panel while recording, then warm weights/context in WebKit.
+            // This is model preparation only; PCM is not transferred until Stop.
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.generation == token, self.recording else { return }
+                self.warmModel()
             }
         } catch {
             endAudio()
             try? FileManager.default.removeItem(at: url)
             recordingURL = nil
             status = "Microphone couldn't start. Try again."
+        }
+    }
+
+    private func warmModel() {
+        guard let surface = surface, surface.window != nil,
+              let automatic = VoiceLanguage(rawValue: "auto") else { return }
+        let token = generation
+        warmStarted = true
+        webVoice.prepare(in: surface, language: automatic) { [weak self] result in
+            guard let self = self, self.generation == token else { return }
+            if case .failure = result {
+                // Preserve the actual recording. Try a cold engine only after Stop.
+                self.warmStarted = false
+            }
         }
     }
 
@@ -106,50 +125,71 @@ final class VoiceRecorder: ObservableObject {
         guard recording, let url = recordingURL else { return }
         endAudio()
         recordingURL = nil
-        guard let model = Bundle.main.url(forResource: "ggml-small-q5_1", withExtension: "bin") else {
-            try? FileManager.default.removeItem(at: url)
-            status = "Offline model missing. Reinstall the full IPA."
-            return
-        }
-        let token = generation
-        let flag = VoiceSpeechEngine.Cancellation()
-        cancellation = flag
+        processingURL = url
         processing = true
-        status = "Transcribing on this iPhone…"
+        status = "Transcribing locally…"
+        let token = generation
         work = Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
+            let audio = await Task.detached(priority: .userInitiated) { () -> Result<[Float], Error> in
+                // No recording is retained. Remove the protected temporary file as soon as it is read.
                 defer { try? FileManager.default.removeItem(at: url) }
-                return Result {
-                    try VoiceSpeechEngine.transcribe(file: url, model: model, language: .automatic, cancellation: flag)
-                }
+                return Result { try Self.readAudio(url) }
             }.value
             guard let self = self, self.generation == token else { return }
-            self.processing = false
-            self.cancellation = nil
+            self.processingURL = nil
             self.work = nil
-            switch result {
-            case .success(let text):
-                self.transcript = text
-                self.status = "Review before inserting."
-            case .failure(let error):
-                self.status = error.localizedDescription
+            switch audio {
+            case .success(let samples): self.transcribe(samples, token: token)
+            case .failure(let error): self.complete(.failure(error), token: token)
             }
+        }
+    }
+
+    private func transcribe(_ samples: [Float], token: UUID) {
+        guard let surface = surface, surface.window != nil,
+              let automatic = VoiceLanguage(rawValue: "auto") else {
+            complete(.failure(RecordingError.modelUnavailable), token: token)
+            return
+        }
+        let finish: (Result<String, Error>) -> Void = { [weak self] result in
+            self?.complete(result, token: token)
+        }
+        if warmStarted {
+            webVoice.transcribe(samples: samples, completion: finish)
+        } else {
+            webVoice.start(in: surface, samples: samples, language: automatic, completion: finish)
+        }
+    }
+
+    private func complete(_ result: Result<String, Error>, token: UUID) {
+        guard generation == token else { return }
+        webVoice.cancel()
+        warmStarted = false
+        processing = false
+        switch result {
+        case .success(let text):
+            transcript = text
+            status = "Review your text."
+        case .failure(let error):
+            status = error.localizedDescription
         }
     }
 
     func cancel() {
         let wasBusy = busy
         generation = UUID()
-        cancellation?.cancel()
-        cancellation = nil
         work?.cancel()
         work = nil
+        webVoice.cancel()
+        warmStarted = false
         requestingPermission = false
         processing = false
         if recorder != nil { endAudio() }
         if let url = recordingURL { try? FileManager.default.removeItem(at: url) }
+        if let url = processingURL { try? FileManager.default.removeItem(at: url) }
         recordingURL = nil
-        if wasBusy { status = "Stopped. Tap Record to try again." }
+        processingURL = nil
+        if wasBusy { status = "Stopped. Tap Record again." }
     }
 
     func send() {
@@ -157,6 +197,55 @@ final class VoiceRecorder: ObservableObject {
         status = VoiceTransfer.send(transcript)
             ? "Sent. Return to your text field and tap Paste in the ClipHistory keyboard within 5 minutes."
             : "Couldn't send this text. Ensure it isn't empty or too long."
+    }
+
+    private enum RecordingError: LocalizedError {
+        case unreadable, empty, tooLong, modelUnavailable
+        var errorDescription: String? {
+            switch self {
+            case .unreadable: return "Couldn't read that recording. Please try again."
+            case .empty: return "No clear speech detected. Try again."
+            case .tooLong: return "Recording exceeded 30 seconds. Try a shorter one."
+            case .modelUnavailable: return "Offline voice model couldn't open. Tap Record to retry."
+            }
+        }
+    }
+
+    nonisolated private static func readAudio(_ url: URL) throws -> [Float] {
+        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        guard file.processingFormat.sampleRate == 16000, file.processingFormat.channelCount == 1,
+              file.length > 0 else { throw RecordingError.unreadable }
+        guard file.length <= 480000 else { throw RecordingError.tooLong }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)) else {
+            throw RecordingError.unreadable
+        }
+        try file.read(into: buffer)
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength >= 5600 else { throw RecordingError.empty }
+        let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        let rms = sqrt(samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(samples.count))
+        guard rms.isFinite && rms > 0.001 else { throw RecordingError.empty }
+        return samples
+    }
+}
+
+/// Visible app model status. The same engine class and signed .appex assets are reused;
+/// the view itself never requests microphone access.
+private struct AppVoiceModelSurface: UIViewRepresentable {
+    let recorder: VoiceRecorder
+    final class Coordinator {
+        weak var recorder: VoiceRecorder?
+        init(_ recorder: VoiceRecorder) { self.recorder = recorder }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(recorder) }
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.clipsToBounds = true
+        recorder.attachSurface(view)
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) { recorder.attachSurface(uiView) }
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.recorder?.detachSurface(uiView)
     }
 }
 
@@ -168,14 +257,11 @@ struct VoiceDictationView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Label("Offline voice typing", systemImage: "waveform")
-                        .font(.title2.weight(.semibold))
-                    Text("Record in English, Hindi or Gujarati without selecting a language. Hindi and Gujarati are written with Roman letters. Nothing is uploaded.")
+                VStack(alignment: .leading, spacing: 16) {
+                    Label("Auto language · Offline", systemImage: "waveform")
+                        .font(.headline)
+                    Text("English · Hinglish · Gujlish")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Label("Auto language • English, Hindi, Gujarati", systemImage: "globe")
-                        .font(.footnote)
                         .foregroundStyle(.secondary)
                     HStack(spacing: 12) {
                         Button {
@@ -183,7 +269,7 @@ struct VoiceDictationView: View {
                         } label: {
                             Label(model.recording ? "Stop" : "Record", systemImage: model.recording ? "stop.fill" : "mic.fill")
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 10)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(model.recording ? .red : .accentColor)
@@ -193,16 +279,23 @@ struct VoiceDictationView: View {
                                 .buttonStyle(.bordered)
                         }
                     }
-                    HStack {
+                    HStack(spacing: 8) {
                         if model.processing || model.requestingPermission { ProgressView().controlSize(.small) }
-                        Text(model.status).font(.footnote).foregroundStyle(.secondary)
+                        Text(model.hasModel ? model.status : "Offline voice assets missing. Reinstall the full IPA.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
+                    // Keep this container attached so prewarming can begin as soon as
+                    // recording actually starts. It has no content or capture when idle.
+                    AppVoiceModelSurface(recorder: model)
+                        .frame(height: model.recording || model.processing ? 32 : 0)
                     if !model.transcript.isEmpty {
                         Text("Transcript").font(.headline)
                         TextEditor(text: $model.transcript)
-                            .frame(minHeight: 140)
+                            .frame(minHeight: 125)
                             .padding(6)
                             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.25)))
+                            .disabled(model.busy)
                         Button {
                             model.send()
                         } label: {
@@ -212,29 +305,24 @@ struct VoiceDictationView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(model.busy || model.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Text("Sending replaces the clipboard with an expiring, device-local transfer. No recording is saved.")
+                        Text("Review before sending. Sending replaces the clipboard with a local, expiring transfer.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text("Speech recognition and Roman spellings may vary, especially when languages switch within a sentence. Review names before inserting.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
                 .padding(20)
             }
             .navigationTitle("Voice")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { model.cancel(); model.releaseModel(); dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { model.cancel(); dismiss() } } }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .background { model.cancel(); model.releaseModel() }
-            if phase == .active { model.prewarm() }
+            if phase == .background { model.cancel() }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notice in
             let raw = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if raw == AVAudioSession.InterruptionType.began.rawValue { model.cancel() }
         }
-        .onAppear { model.prewarm() }
-        .onDisappear { model.cancel(); model.releaseModel() }
+        .onDisappear { model.cancel() }
     }
 }

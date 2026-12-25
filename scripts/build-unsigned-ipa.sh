@@ -13,6 +13,7 @@ cd "$ROOT_DIR"
 bash scripts/test-clipboard-core.sh
 bash scripts/prepare-voice-assets.sh
 if [ ! -s VoiceWASMAssets/clip-voice.js ] || [ ! -s VoiceWASMAssets/clip-model.js ]; then bash scripts/prepare-voice-wasm.sh; fi
+if [ ! -s VoiceWASMAssets/shruti-hi-bytes.js ] || [ ! -s VoiceWASMAssets/shruti-gu-bytes.js ] || [ ! -s VoiceWASMAssets/needle.js ]; then bash scripts/prepare-shruti-assets.sh; fi
 bash scripts/test-voice-engine.sh
 
 rm -rf "$BUILD_DIR"
@@ -40,7 +41,7 @@ test -s "$APP_PATH/VOICE-LICENSES.txt"
 test -s "$APP_PATH/Frameworks/whisper.framework/whisper"
 test ! -e "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/ggml-small-q5_1.bin"
 test -s "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/ggml-tiny-q5_1.bin"
-for asset in index.html infer.js clip-model.js clip-voice.js; do
+for asset in index.html infer.js clip-model.js clip-voice.js needle.js shruti-wasm-bytes.js shruti-hi-bytes.js shruti-gu-bytes.js shruti.js SHRUTI-LICENSES.txt; do
   test -s "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/VoiceWASMAssets/$asset"
 done
 otool -L "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/ClipboardHistoryKeyboard" | grep -F 'whisper.framework'

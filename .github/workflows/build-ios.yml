@@ -34,6 +34,17 @@ jobs:
           node Tests/VoiceWASMNodeTest.cjs /tmp/clipvoice.pcm
           node Tests/VoiceWASMPageTest.cjs /tmp/clipvoice.pcm
 
+      - name: Prepare fast offline Hindi and Gujarati models
+        run: bash scripts/prepare-shruti-assets.sh
+
+      - name: Verify packaged Shruti engine and Apple WebKit
+        run: |
+          mkdir -p /tmp/clip-shruti-fixtures
+          cp /tmp/clipvoice.pcm /tmp/clip-shruti-fixtures/english.pcm
+          node Tests/ShrutiPageTest.cjs /tmp/clip-shruti-fixtures
+          swiftc -framework AppKit -framework WebKit Tests/ShrutiWebKitSmoke.swift -o /tmp/shruti-webkit
+          /tmp/shruti-webkit /tmp/clipvoice.pcm
+
       - name: Build and package
         run: bash scripts/build-unsigned-ipa.sh
 

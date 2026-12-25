@@ -54,7 +54,7 @@
     try {
       label("Transcribing offline…");
       const raw = atob(encodedPCM);
-      if (raw.length < 11200 || raw.length > 320000 || raw.length%2) throw new Error("No clear speech detected.");
+      if (raw.length < 11200 || raw.length > 960000 || raw.length%2) throw new Error("No clear speech detected.");
       const module = await prepareModel();
       label("Transcribing offline…");
       const ptr = module._malloc(raw.length);

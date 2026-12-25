@@ -26,6 +26,7 @@ targets:
       - path: Shared/EmojiCatalog.swift
       - path: Shared/VoiceTransfer.swift
       - path: Shared/WordDictionaryTransfer.swift
+      - path: KeyboardExtension/KeyboardVoiceWASM.swift
       - path: SharedResources/EmojiCatalog.json
         buildPhase: resources
       - path: SharedResources/UNICODE-LICENSE.txt
