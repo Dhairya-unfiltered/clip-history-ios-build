@@ -1,0 +1,40 @@
+name: Extended real keyboard copy paste and slow space
+on:
+  push:
+    branches: [keyboard-startup-smoke]
+    paths: [.github/workflows/keyboard-extended-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  actual-clipboard:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8ea2b8773513ead9bfa640680eea4e13ce520a13
+      - uses: actions/checkout@v4
+        with:
+          ref: keyboard-startup-smoke
+          path: qa-harness
+      - run: |
+          cp qa-harness/Tests/KeyboardExtendedUITests.swift Tests/
+          cp qa-harness/scripts/test-keyboard-extended.sh scripts/
+          brew install xcodegen
+      - run: bash scripts/prepare-shruti-assets.sh
+      - run: bash scripts/test-keyboard-extended.sh
+      - name: Report live keyboard and exact clipboard assertions
+        if: always()
+        run: |
+          grep -E 'CLIPHISTORY|Assertion|error:|Test Case' build/keyboard-ui/xcodebuild.log | tail -n 100 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Extended-keyboard-real-simulator-evidence
+          path: |
+            build/keyboard-ui/KeyboardStartup.xcresult
+            build/keyboard-ui/*.log
+            build/keyboard-ui/*.ips
+            build/keyboard-ui/*.png
+          if-no-files-found: warn
+          retention-days: 7
