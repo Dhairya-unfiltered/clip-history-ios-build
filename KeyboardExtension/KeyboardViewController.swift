@@ -15,6 +15,7 @@ final class KeyboardViewController: UIInputViewController {
     private let clipboardButton = UIButton(type: .system)
     private let lettersButton = UIButton(type: .system)
     private let editButton = UIButton(type: .system)
+    private let floatingButton = UIButton(type: .system)
     private let pasteControl: UIPasteControl = {
         var configuration = UIPasteControl.Configuration()
         configuration.displayMode = .labelOnly
@@ -26,6 +27,8 @@ final class KeyboardViewController: UIInputViewController {
     private let pasteReceiver = PasteReceiverView()
     private var panel: Panel = .keys
     private var selecting = false
+    private var showingFloatingHelp = false
+    private var floatingHelpLabel: UILabel?
     private var selected = Set<UUID>()
     private var shift = false
     private var capsLock = false
@@ -84,6 +87,10 @@ final class KeyboardViewController: UIInputViewController {
         toolbar.addArrangedSubview(clipboardButton)
         toolbar.addArrangedSubview(UIView())
         toolbar.addArrangedSubview(editButton)
+        configureTool(floatingButton, icon: "pip.enter", title: "Floating capture and transfer") { [weak self] in
+            self?.showFloatingHelp()
+        }
+        toolbar.addArrangedSubview(floatingButton)
         let copy = UIButton(type: .system)
         copy.setTitle("Copy", for: .normal)
         copy.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
@@ -184,6 +191,7 @@ final class KeyboardViewController: UIInputViewController {
         lettersButton.backgroundColor = panel == .keys ? .tertiarySystemFill : .clear
         clipboardButton.backgroundColor = panel == .history ? .tertiarySystemFill : .clear
         editButton.isHidden = panel != .history
+        floatingButton.isHidden = panel != .history
         let icon = selecting ? (selected.isEmpty ? "xmark.circle" : "trash") : "checkmark.circle"
         editButton.setImage(UIImage(systemName: icon), for: .normal)
         editButton.accessibilityLabel = selecting ? (selected.isEmpty ? "Cancel selection" : "Delete selected clips") : "Select clips"
@@ -200,8 +208,10 @@ final class KeyboardViewController: UIInputViewController {
         if board.contains(pasteboardTypes: [HistoryStore.transferType]),
            let data = board.data(forPasteboardType: HistoryStore.transferType) {
             if let transfer = try? JSONDecoder().decode(HistoryTransfer.self, from: data) {
-                store.importHistory(transfer.items)
-                emojiAliases.replace(transfer.emojiAliases)
+                if transfer.origin != "keyboard" {
+                    store.importHistory(transfer.items, deleted: transfer.deletions ?? [:])
+                    emojiAliases.replace(transfer.emojiAliases)
+                }
                 if panel == .emoji { refreshEmojiResults() }
             } else if let rows = try? JSONDecoder().decode([HistoryItem].self, from: data) {
                 store.importHistory(rows)
@@ -215,6 +225,54 @@ final class KeyboardViewController: UIInputViewController {
         store.capture(text)
         table.reloadData()
         refreshHistory()
+    }
+
+    private func showFloatingHelp() {
+        showingFloatingHelp.toggle()
+        show(.history)
+    }
+
+    private func floatingHelpRow() -> UIStackView {
+        let label = UILabel()
+        label.text = "Open ClipHistory from your Home Screen, then tap PiP."
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = .secondaryLabel
+        label.numberOfLines = 2
+        floatingHelpLabel = label
+        var views: [UIView] = [label]
+        if !store.usesSharedContainer && hasFullAccess {
+            let send = UIButton(type: .system)
+            send.setTitle("Send to app", for: .normal)
+            send.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+            send.accessibilityHint = "Replaces the clipboard with a local history transfer. Open the app to import."
+            send.addAction(UIAction { [weak self] _ in
+                self?.sendHistoryToApp()
+                self?.floatingHelpLabel?.text = "History transfer prepared. Open ClipHistory to import."
+            }, for: .touchUpInside)
+            send.widthAnchor.constraint(equalToConstant: 94).isActive = true
+            views.append(send)
+        }
+        let close = UIButton(type: .system)
+        close.setImage(UIImage(systemName: "xmark"), for: .normal)
+        close.tintColor = .secondaryLabel
+        close.accessibilityLabel = "Close floating capture help"
+        close.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        close.addAction(UIAction { [weak self] _ in self?.showFloatingHelp() }, for: .touchUpInside)
+        views.append(close)
+        return row(views, height: 48, equal: false)
+    }
+
+    private func sendHistoryToApp() {
+        guard hasFullAccess else { return }
+        store.reload()
+        let transfer = HistoryTransfer(items: store.items, emojiAliases: [:], origin: "keyboard", deletions: store.deletionRecords)
+        guard let data = try? JSONEncoder().encode(transfer) else { return }
+        var entry: [String: Any] = [HistoryStore.transferType: data]
+        if let first = store.items.first { entry[UTType.utf8PlainText.identifier] = first.text }
+        let board = UIPasteboard.general
+        board.setItems([entry], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)])
+        lastCount = board.changeCount
+        UserDefaults.standard.set(board.changeCount, forKey: "keyboard-last-pasteboard-count")
     }
 
     private func copyText() {
@@ -242,13 +300,14 @@ final class KeyboardViewController: UIInputViewController {
         stopDeleting()
         hidePreview()
         if newPanel != .emoji { emojiSearching = false; emojiQuery = "" }
-        if newPanel != .history { selecting = false; selected.removeAll() }
+        if newPanel != .history { selecting = false; selected.removeAll(); showingFloatingHelp = false }
         panel = newPanel
         bodyStack.arrangedSubviews.forEach { bodyStack.removeArrangedSubview($0); $0.removeFromSuperview() }
         switch panel {
         case .keys: buildKeys()
         case .emoji: buildEmoji()
         case .history:
+            if showingFloatingHelp { bodyStack.addArrangedSubview(floatingHelpRow()) }
             bodyStack.addArrangedSubview(table)
             table.reloadData()
             bodyStack.addArrangedSubview(bottomRow(history: true))
@@ -603,6 +662,23 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
         cell.accessoryType = selecting && selected.contains(item.id) ? .checkmark : .none
         cell.accessibilityHint = selecting ? "Select for deletion" : "Insert at cursor"
         return cell
+    }
+
+    func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard !selecting, store.items.indices.contains(indexPath.row) else { return nil }
+        let id = store.items[indexPath.row].id
+        let action = UIContextualAction(style: .destructive, title: "Delete") { [weak self] _, _, complete in
+            guard let self = self else { complete(false); return }
+            self.store.remove(ids: [id])
+            self.selected.remove(id)
+            tableView.reloadData()
+            self.refreshHistory()
+            complete(true)
+        }
+        action.image = UIImage(systemName: "trash")
+        let config = UISwipeActionsConfiguration(actions: [action])
+        config.performsFirstActionWithFullSwipe = true
+        return config
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {

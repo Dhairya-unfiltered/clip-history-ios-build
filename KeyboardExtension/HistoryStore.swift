@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 struct HistoryItem: Codable, Equatable, Identifiable {
     let id: UUID
@@ -12,6 +13,9 @@ final class HistoryStore {
     static let transferType = "com.clipboardhistory.history-transfer"
     private let defaults = UserDefaults.standard
     private let storageKey = "clipboard-history-v1"
+    private let deletionsKey = "clipboard-deletions-v1"
+    var deletionRecords: [String: Date] { defaults.dictionary(forKey: deletionsKey) as? [String: Date] ?? [:] }
+    private func digest(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
     private let sharedURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: HistoryStore.group)?.appendingPathComponent("history.json")
     var usesSharedContainer: Bool { sharedURL != nil }
     private(set) var items: [HistoryItem] = []
@@ -72,21 +76,40 @@ final class HistoryStore {
             guard list.first?.text != text else { return }
             list.removeAll { $0.text == text }
             list.insert(HistoryItem(id: UUID(), text: text, capturedAt: Date()), at: 0)
+            var deletions = deletionRecords
+            deletions.removeValue(forKey: digest(text))
+            defaults.set(deletions, forKey: deletionsKey)
             added = true
         }
         return added
     }
 
     func remove(ids: Set<UUID>) {
-        mutate { $0.removeAll { ids.contains($0.id) } }
+        mutate { list in
+            var deletions = deletionRecords
+            let now = Date()
+            for item in list where ids.contains(item.id) { deletions[digest(item.text)] = now }
+            defaults.set(deletions, forKey: deletionsKey)
+            list.removeAll { ids.contains($0.id) }
+        }
     }
 
-    func importHistory(_ incoming: [HistoryItem]) {
+    // Explicit transfers merge both histories by capture time and propagate deletion
+    // timestamps. Only hashes of deleted text are retained, never the deleted content.
+    func importHistory(_ incoming: [HistoryItem], deleted: [String: Date] = [:]) {
         mutate { list in
-            var known = Set(list.map(\.text))
-            for item in incoming.reversed() where !item.text.isEmpty {
-                if known.insert(item.text).inserted { list.insert(item, at: 0) }
+            var deletions = deletionRecords
+            for (key, date) in deleted {
+                deletions[key] = max(deletions[key] ?? .distantPast, date)
             }
+            var newest: [String: HistoryItem] = [:]
+            for item in list + incoming where !item.text.isEmpty {
+                guard item.capturedAt > (deletions[digest(item.text)] ?? .distantPast) else { continue }
+                if let existing = newest[item.text], existing.capturedAt >= item.capturedAt { continue }
+                newest[item.text] = item
+            }
+            list = newest.values.sorted { $0.capturedAt > $1.capturedAt }
+            defaults.set(deletions, forKey: deletionsKey)
         }
     }
 }

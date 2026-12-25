@@ -36,6 +36,8 @@ final class EmojiAliases {
 struct HistoryTransfer: Codable {
     let items: [HistoryItem]
     let emojiAliases: [String: String]
+    let origin: String?
+    let deletions: [String: Date]?
 }
 
 final class EmojiCatalog {

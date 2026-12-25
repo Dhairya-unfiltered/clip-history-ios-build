@@ -152,7 +152,15 @@ final class CaptureMonitor: NSObject, ObservableObject {
         lastChange = change
         UserDefaults.standard.set(change, forKey: "app-last-pasteboard-count")
         // The system can refuse or prompt for access. Never use workarounds to bypass that choice.
-        if board.contains(pasteboardTypes: [HistoryStore.transferType]) { return }
+        if board.contains(pasteboardTypes: [HistoryStore.transferType]) {
+            if let data = board.data(forPasteboardType: HistoryStore.transferType),
+               let transfer = try? JSONDecoder().decode(HistoryTransfer.self, from: data),
+               transfer.origin == "keyboard" {
+                store.importHistory(transfer.items, deleted: transfer.deletions ?? [:])
+                reload()
+            }
+            return
+        }
         guard board.hasStrings || board.hasURLs,
               let text = board.string ?? board.url?.absoluteString, !text.isEmpty else { return }
         store.capture(text)
@@ -178,7 +186,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
 
     func exportToKeyboard() {
         EmojiAliases.shared.reload()
-        let transfer = HistoryTransfer(items: items, emojiAliases: EmojiAliases.shared.values)
+        let transfer = HistoryTransfer(items: items, emojiAliases: EmojiAliases.shared.values, origin: "app", deletions: store.deletionRecords)
         guard let data = try? JSONEncoder().encode(transfer) else { return }
         let board = UIPasteboard.general
         var entry: [String: Any] = [HistoryStore.transferType: data]

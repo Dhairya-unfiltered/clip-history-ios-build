@@ -142,7 +142,7 @@ struct ContentView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !monitor.sharedHistory && (!monitor.items.isEmpty || !EmojiAliases.shared.values.isEmpty) {
+                if !monitor.sharedHistory {
                     Button("Send to keyboard") { showTransferHelp = true }
                         .font(.caption.weight(.medium))
                 }
@@ -190,7 +190,7 @@ struct ContentView: View {
                     Label("On-device storage", systemImage: "lock")
                     Text("No account, analytics or cloud sync. iOS may ask before reading copied text. Floating capture only checks new clipboard content while iOS permits it and cannot recover overwritten clips.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Text(monitor.sharedHistory ? "Shared app and keyboard history is enabled." : "This signing profile has separate app and keyboard storage. Use Send to keyboard to transfer saved clips if needed.")
+                    Text(monitor.sharedHistory ? "Shared app and keyboard history is enabled." : "This signing profile has separate app and keyboard storage. Send to keyboard transfers the app history; the keyboard's floating capture menu can send its history back. Reopen the other side to import.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
