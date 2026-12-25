@@ -20,6 +20,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var onState: ((State) -> Void)?
     private var onResult: ((String) -> Void)?
     private var webView: WKWebView?
+    private weak var hostContainer: UIView?
+    private var wasmEngine: KeyboardVoiceWASM?
     private var heartbeat: Timer?
     private var timer: Timer?
     private var stopTimer: Timer?
@@ -46,6 +48,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         self.onState = onState
         self.onResult = onResult
         self.language = language
+        self.hostContainer = container
         self.id = UUID()
         self.frames.removeAll(keepingCapacity: false)
         self.stopping = false
@@ -156,6 +159,9 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     private func dispose() {
         closeWebCapture()
+        wasmEngine?.cancel()
+        wasmEngine = nil
+        hostContainer = nil
         id = UUID()
         stopping = false
         cancellation?.cancel()
@@ -175,6 +181,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         stopTimer?.invalidate()
         cancellation?.cancel()
         work?.cancel()
+        wasmEngine?.cancel()
         if let observer = memoryObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = interruptionObserver { NotificationCenter.default.removeObserver(observer) }
         // The web view owns the stream; its JS heartbeat also closes capture if the extension disappears.
@@ -264,15 +271,50 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         closeWebCapture()
         stopping = false
         guard frames.count >= 5600 else { fail("No clear speech detected. Try again."); return }
-        // Recheck as close to allocating the model as possible. A zero result is not proof of memory.
+        let utterance = frames
+        frames.removeAll(keepingCapacity: false)
+        // Preferred path: WebKit process owns model memory; native keyboard only bridges the bounded PCM.
+        if KeyboardVoiceWASM.isBundled, let panel = hostContainer, panel.window != nil {
+            let token = id
+            let engine = KeyboardVoiceWASM()
+            wasmEngine = engine
+            transition(.processing)
+            engine.start(in: panel, samples: utterance, language: language) { [weak self] result in
+                guard let self = self, self.id == token else { return }
+                self.wasmEngine = nil
+                switch result {
+                case .success(let text):
+                    self.deliver(text)
+                case .failure(let error):
+                    // No forced low-memory allocation. Native fallback only when clearly within budget.
+                    if os_proc_available_memory() >= self.minimumAvailableMemory {
+                        self.processNative(utterance)
+                    } else {
+                        self.fail(error.localizedDescription)
+                    }
+                }
+            }
+        } else {
+            processNative(utterance)
+        }
+    }
+
+    private func deliver(_ text: String) {
+        let callback = self.onResult
+        self.dispose()
+        self.transition(.idle)
+        self.onState = nil
+        self.onResult = nil
+        callback?(text)
+    }
+
+    private func processNative(_ utterance: [Float]) {
         guard os_proc_available_memory() >= minimumAvailableMemory else {
             fail("iOS didn't give this keyboard enough memory for local voice. Use ClipHistory's Voice screen."); return
         }
         guard let model = Bundle.main.url(forResource: "ggml-tiny-q5_1", withExtension: "bin") else {
             fail("Keyboard model unavailable. Reinstall the preview."); return
         }
-        let utterance = frames
-        frames.removeAll(keepingCapacity: false)
         let selectedLanguage = language
         let token = id
         let flag = VoiceSpeechEngine.Cancellation()
@@ -293,12 +335,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             self.work = nil
             switch result {
             case .success(let text):
-                let callback = self.onResult
-                self.dispose()
-                self.transition(.idle)
-                self.onState = nil
-                self.onResult = nil
-                callback?(text)
+                self.deliver(text)
             case .failure(let error):
                 self.fail(error.localizedDescription)
             }
