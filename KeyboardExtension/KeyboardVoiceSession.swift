@@ -57,12 +57,11 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         guard Bundle.main.url(forResource: "ggml-tiny-q5_1", withExtension: "bin") != nil else {
             fail("Keyboard voice model is missing. Reinstall the preview IPA."); return
         }
-        // The extension can report notDetermined even when permission belongs to
-        // the containing app. Let the explicit WebKit prompt handle consent;
-        // never override a denied or restricted microphone.
-        let permission = AVCaptureDevice.authorizationStatus(for: .audio)
-        guard permission != .denied && permission != .restricted else {
-            fail("Grant microphone permission in ClipHistory once, then return to the keyboard."); return
+        // Use the audio recording permission (the same API as the working
+        // public WebKit keyboard demo), not camera/capture-session authorization.
+        // A user may grant the containing app's microphone permission once.
+        guard !microphoneDenied else {
+            fail("iOS microphone is denied. Enable ClipHistory in Settings → Privacy & Security → Microphone."); return
         }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -75,6 +74,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         view.backgroundColor = .clear
         view.scrollView.backgroundColor = .clear
         view.scrollView.isScrollEnabled = false
+        // No web focus or tap is required. The native mic button is the explicit recording gesture.
+        view.isUserInteractionEnabled = false
         view.navigationDelegate = self
         view.uiDelegate = self
         container.addSubview(view)
@@ -96,11 +97,18 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             self.fail("Microphone interrupted. Tap the mic to try again.")
         }
         // Tear down if permission or WebContent startup stalls. Do not wait indefinitely.
-        timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
             guard let self = self, self.id == token, self.state == .starting else { return }
             self.fail("Microphone didn't start. Try ClipHistory's offline Voice screen.")
         }
         view.loadHTMLString(Self.localPage, baseURL: URL(string: "https://\(host)/")!)
+    }
+
+    private var microphoneDenied: Bool {
+        if #available(iOS 17.0, *) {
+            return AVAudioApplication.shared.recordPermission == .denied
+        }
+        return AVAudioSession.sharedInstance().recordPermission == .denied
     }
 
     func stop() {
@@ -198,8 +206,12 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             guard let view = self.webView, view.window != nil else { self.cancel(); return }
             view.evaluateJavaScript("window.clipHeartbeat && window.clipHeartbeat('\(token.uuidString)')", completionHandler: nil)
         }
-        webView.evaluateJavaScript("window.clipStart('\(token.uuidString)')") { [weak self] _, error in
-            if error != nil, let self = self, self.id == token { self.fail("Microphone unavailable in this keyboard. Use ClipHistory's offline Voice screen.") }
+        // An async JS function returns a Promise, which evaluateJavaScript
+        // cannot always bridge. Return a primitive immediately, as the demo does.
+        webView.evaluateJavaScript("window.clipStart('\(token.uuidString)'); 0") { [weak self] _, error in
+            if let error = error, let self = self, self.id == token {
+                self.fail("Mic page start failed [\((error as NSError).code)]. Tap Retry.")
+            }
         }
     }
 
@@ -230,10 +242,10 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             decisionHandler(.deny); return
         }
         permissionWasRequested = true
-        // A native mic tap is explicit consent for this single local page. An
-        // authorized system microphone needs no duplicate WebKit origin dialog.
-        // If system authorization isn't known, use the ordinary permission prompt.
-        decisionHandler(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized ? .grant : .prompt)
+        // Only this immutable local page, one native user tap, and a mic-only
+        // request can reach here. Avoid an unpresentable per-origin web popup.
+        // This decision does not change or override iOS-level microphone permission.
+        decisionHandler(microphoneDenied ? .deny : .grant)
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -265,9 +277,15 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             guard state == .recording else { return }
             process()
         case "unavailable":
-            fail("Microphone not supported or permission denied. Use the Voice screen in ClipHistory.")
+            let reason = (body["data"] as? String ?? "UnknownError").prefix(60)
+            if reason.contains("NotAllowedError") || microphoneDenied {
+                fail("Mic permission [\(reason)]. Grant ClipHistory microphone access in iOS Settings and retry.")
+            } else {
+                fail("Mic couldn't start [\(reason)]. Tap Retry.")
+            }
         case "cancelled":
-            fail("Recording stopped because the keyboard was inactive.")
+            let reason = (body["data"] as? String ?? "inactive").prefix(60)
+            fail("Recording stopped [\(reason)]. Tap Retry.")
         default: break
         }
     }
@@ -358,9 +376,10 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
   'use strict';
   let active = null, stream = null, ctx = null, source = null, processor = null, gain = null;
   let beat = 0, started = 0, watch = null, hardStop = null, phase = 0, sum = 0, count = 0;
+  let audioSession = null, previousAudioType = 'auto';
   const set = s => { document.getElementById('status').textContent = s; };
   const send = (id,type,data) => { try { window.webkit.messageHandlers.clipVoice.postMessage({id,type,data}); } catch(_){} };
-  function end(id, reason) {
+  function end(id, reason, detail = null) {
     if (active !== id) return;
     active = null;
     clearInterval(watch); clearTimeout(hardStop); watch = null; hardStop = null;
@@ -368,31 +387,36 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     if (source) try{source.disconnect()}catch(_){}
     if (gain) try{gain.disconnect()}catch(_){}
     if (stream) stream.getTracks().forEach(t => t.stop());
-    if (ctx) try{ctx.close().catch(()=>{})}catch(_){}
-    stream = ctx = source = processor = gain = null;
+    if (ctx) { ctx.onstatechange = null; try{ctx.close().catch(()=>{})}catch(_){} }
+    if (audioSession) try { audioSession.onstatechange = null; audioSession.type = previousAudioType; } catch(_) {}
+    stream = ctx = source = processor = gain = audioSession = null;
     set('Microphone closed');
-    if (reason) send(id,reason,null);
+    if (reason) send(id,reason,detail);
   }
-  window.clipHeartbeat = id => { if(active === id) beat = Date.now(); };
+  window.clipHeartbeat = id => { if(active === id) beat = performance.now(); };
   window.clipStop = (id, finish) => end(id, finish ? 'done' : null);
   window.clipStart = async id => {
     if (active !== null) return;
-    active = id; beat = Date.now(); started = 0; phase = sum = count = 0;
-    watch = setInterval(() => { if (active === id && (Date.now()-beat > 2200 || (started && Date.now()-started > 10500))) end(id, 'cancelled'); }, 300);
+    active = id; beat = performance.now(); started = 0; phase = sum = count = 0;
+    // The native 15-second startup deadline controls any pending permission.
+    // Start the dead-man clock only after WebKit actually opens the microphone.
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('Unavailable');
-      if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
-      const acquired = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true},video:false});
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('MediaDevices unavailable');
+      audioSession = navigator.audioSession;
+      previousAudioType = audioSession?.type ?? 'auto';
+      // Some WebKit versions reject audioSession.type; that must not block getUserMedia.
+      try { if (audioSession) audioSession.type = 'play-and-record'; } catch(_) {}
+      const acquired = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});
       if (active !== id) { acquired.getTracks().forEach(t=>t.stop()); return; }
       stream = acquired;
       const Audio = window.AudioContext || window.webkitAudioContext;
       if (!Audio) throw new Error('Unavailable');
-      ctx = new Audio();
+      ctx = new Audio({latencyHint:'interactive'});
       await ctx.resume();
       if (active !== id) return;
       if (ctx.sampleRate < 16000 || ctx.sampleRate > 192000) throw new Error('Unsupported sample rate');
       source = ctx.createMediaStreamSource(stream);
-      processor = ctx.createScriptProcessor(2048,1,1);
+      processor = ctx.createScriptProcessor(1024,1,1);
       gain = ctx.createGain(); gain.gain.value = 0;
       processor.onaudioprocess = e => {
         if (active !== id) return;
@@ -412,15 +436,25 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         out.forEach((v,i)=>dv.setInt16(i*2,v,true));
         if(bytes.length) send(id,'pcm',btoa(String.fromCharCode.apply(null,bytes)));
       };
-      stream.getTracks().forEach(t => t.onended = () => end(id,'cancelled'));
-      source.connect(processor); processor.connect(gain); gain.connect(ctx.destination);
-      started = Date.now();
+      stream.getTracks().forEach(t => t.onended = () => end(id,'cancelled','track-ended'));
+      processor.connect(gain); gain.connect(ctx.destination); source.connect(processor);
+      ctx.onstatechange = () => { if(active === id && ctx && ctx.state !== 'running') end(id,'cancelled','context-'+ctx.state); };
+      if (audioSession) audioSession.onstatechange = () => {
+        if(active === id && audioSession.state === 'interrupted') end(id,'cancelled','audio-interrupted');
+      };
+      started = performance.now(); beat = started;
+      watch = setInterval(() => {
+        if(active === id && performance.now()-beat > 3500) end(id,'cancelled','heartbeat-expired');
+      }, 500);
       hardStop = setTimeout(()=>end(id,'done'),10000);
       set('Listening • Tap mic to stop'); send(id,'started',null);
-    } catch(_) { end(id,'unavailable'); }
+    } catch(error) {
+      // Do not log voice data; surface only the browser error class.
+      end(id,'unavailable',String(error?.name || 'UnknownError').slice(0,60));
+    }
   };
-  window.addEventListener('pagehide',()=> { if(active) end(active,'cancelled'); });
-  document.addEventListener('visibilitychange',()=>{ if(document.hidden && active) end(active,'cancelled'); });
+  window.addEventListener('pagehide',()=> { if(active) end(active,'cancelled','page-hidden'); });
+  document.addEventListener('visibilitychange',()=>{ if(document.hidden && active && started) end(active,'cancelled','panel-hidden'); });
 })();
 </script></body></html>
 """
