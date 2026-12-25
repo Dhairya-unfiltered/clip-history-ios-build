@@ -68,9 +68,9 @@ import UIKit
             XCTAssertTrue(keyboards.waitForExistence(timeout: 6), settings.debugDescription)
             keyboards.tap()
         }
-        let installed = settings.cells.containing(.staticText, matching: name).firstMatch
+        let installed = settings.cells.containing(name).firstMatch
         if !installed.exists {
-            let add = addKey.exists ? addKey : settings.staticTexts.containing(NSPredicate(format:"label CONTAINS[c] 'Add New Keyboard'")).firstMatch
+            let add = addKey.exists ? addKey : settings.staticTexts.matching(NSPredicate(format:"label CONTAINS[c] 'Add New Keyboard'")).firstMatch
             XCTAssertTrue(add.waitForExistence(timeout: 6), settings.debugDescription)
             add.tap()
             let option = settings.staticTexts.matching(name).firstMatch
