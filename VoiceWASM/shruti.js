@@ -37,14 +37,14 @@
      const wasm=new Uint8Array(bundle.size);
      copyChunks(bundle,wasm);
      delete globalThis.shrutiBytes.wasm;
-     // The two language models have separate im-memory contexts.
+     // The two language models have separate in-memory contexts.
      return [await createModel(wasm,"hi"),await createModel(wasm,"gu")];
    })();
    return modelsPromise;
  }
  function parsePCM(encoded) {
    const raw=atob(encoded);
-   if(raw.length<11200||raw.length>320000||raw.length%2)throw Error("No clear speech detected.");
+   if(raw.length<11200||raw.length>960000||raw.length%2)throw Error("No clear speech detected.");
    const pcm=new Float32Array(raw.length/2);
    let peak=0,sum=0,first=-1,last=-1;
    // Conservative no-speech check: reject actual silence, but avoid deleting quiet speech.
