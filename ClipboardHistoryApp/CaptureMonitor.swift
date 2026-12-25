@@ -13,8 +13,10 @@ final class CaptureMonitor: NSObject, ObservableObject {
     @Published private(set) var isStarting = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var transferPrepared = false
-    private let sessionKey = "floating-capture-session-v2"
-    private let transferKey = "floating-capture-transferred-v2"
+    @Published private(set) var hasUnreadableSession = false
+    @Published private(set) var requiresBatchAction = false
+    private let sessionStore = FloatingCaptureStore()
+    private var committedBatch = FloatingCaptureBatch()
     private let store = HistoryStore.shared
     var sharedHistory: Bool { store.usesSharedContainer }
     private var layer: AVSampleBufferDisplayLayer?
@@ -30,18 +32,57 @@ final class CaptureMonitor: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        if let data = UserDefaults.standard.data(forKey: sessionKey),
-           let saved = try? JSONDecoder().decode([HistoryItem].self, from: data) {
-            items = saved
-        }
-        transferPrepared = UserDefaults.standard.bool(forKey: transferKey)
+        loadSession()
     }
 
-    private func persistSession() {
-        if let data = try? JSONEncoder().encode(items) {
-            UserDefaults.standard.set(data, forKey: sessionKey)
+    private func loadSession() {
+        let loaded = sessionStore.load()
+        hasUnreadableSession = loaded.batch == nil
+        if let batch = loaded.batch {
+            committedBatch = batch
+            items = batch.items
+            transferPrepared = batch.transferPrepared
         }
-        UserDefaults.standard.set(transferPrepared, forKey: transferKey)
+        requiresBatchAction = hasUnreadableSession || loaded.notice != nil
+        errorMessage = loaded.notice
+    }
+
+    /// Retry reading without changing unreadable or protected original data.
+    func retrySessionRead() {
+        guard !isActive && !isStarting else { return }
+        loadSession()
+    }
+
+    private func commit(_ next: FloatingCaptureBatch, allowRecovery: Bool = false) throws {
+        // The visible batch changes only after a bounded atomic write has succeeded.
+        try sessionStore.save(next, allowRecovery: allowRecovery)
+        committedBatch = next
+        items = next.items
+        transferPrepared = next.transferPrepared
+        hasUnreadableSession = false
+    }
+
+    private func pauseForBatchAction(_ message: String, rejectedCount: Int? = nil) {
+        if let rejectedCount = rejectedCount { blockedChange = rejectedCount }
+        errorMessage = message
+        requiresBatchAction = true
+        playing = false
+        controller?.invalidatePlaybackState()
+        renderFrame()
+    }
+
+    /// Intended for an explicitly confirmed Clear saved batch action.
+    func clearSession() {
+        do {
+            try commit(FloatingCaptureBatch())
+            requiresBatchAction = false
+            errorMessage = nil
+            lastChange = clipboard.changeCount
+            blockedChange = nil
+            renderFrame()
+        } catch {
+            pauseForBatchAction("Could not clear the saved batch. Original data is kept.")
+        }
     }
 
     func prepare(_ display: AVSampleBufferDisplayLayer) {
@@ -91,6 +132,16 @@ final class CaptureMonitor: NSObject, ObservableObject {
             controller?.stopPictureInPicture()
             return
         }
+        guard !hasUnreadableSession else {
+            errorMessage = "Saved floating batch could not be read. Retry reading or explicitly clear it before capturing."
+            requiresBatchAction = true
+            return
+        }
+        if let problem = committedBatch.limitProblem {
+            errorMessage = problem.localizedDescription + " Previous clips are kept."
+            requiresBatchAction = true
+            return
+        }
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             errorMessage = "Picture in Picture is not supported on this device."
             return
@@ -109,6 +160,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
             return
         }
         errorMessage = nil
+        requiresBatchAction = false
         isStarting = true
         playing = true
         pip.invalidatePlaybackState()
@@ -167,13 +219,18 @@ final class CaptureMonitor: NSObject, ObservableObject {
         let snapshot = clipboard.read()
         switch snapshot.content {
         case .text(let text) where !text.isEmpty:
-            var batch = HistoryState(items: items)
-            batch.capture(text)
-            items = batch.items
-            transferPrepared = false
-            lastChange = snapshot.count
-            blockedChange = nil
-            persistSession()
+            do {
+                let candidate = try committedBatch.capturing(text)
+                try commit(candidate)
+                requiresBatchAction = false
+                errorMessage = nil
+                lastChange = snapshot.count
+                blockedChange = nil
+            } catch let limit as FloatingCaptureBatch.Limit {
+                pauseForBatchAction(limit.localizedDescription + " Previous clips are kept. Resume capture and copy again when ready.", rejectedCount: snapshot.count)
+            } catch {
+                pauseForBatchAction("Could not save this clip. Previous clips are kept. Send or remove saved clips, then retry.", rejectedCount: snapshot.count)
+            }
         case .unavailable:
             // Respect a denied read; no repeated permission prompts for one copy.
             blockedChange = snapshot.count
@@ -186,11 +243,31 @@ final class CaptureMonitor: NSObject, ObservableObject {
     }
 
     func remove(_ ids: Set<UUID>) {
-        items.removeAll { ids.contains($0.id) }
-        persistSession()
+        guard !hasUnreadableSession else { return }
+        let next = committedBatch.removing(ids)
+        guard next != committedBatch else { return }
+        do {
+            // An older oversized batch may be reduced gradually. Explicit removal is
+            // allowed within the hard recovery ceiling even if it is still over normal limits.
+            try commit(next, allowRecovery: true)
+            requiresBatchAction = next.limitProblem != nil
+            errorMessage = next.limitProblem.map { _ in "Previous batch is still over the floating limit. Remove more clips." }
+            renderFrame()
+        } catch {
+            pauseForBatchAction("Could not remove clips safely. Previous clips are kept.")
+        }
     }
 
     func exportToKeyboard() {
+        guard !hasUnreadableSession else {
+            errorMessage = "Saved floating batch could not be read. Retry reading or explicitly clear it."
+            return
+        }
+        if let problem = committedBatch.limitProblem {
+            errorMessage = problem.localizedDescription + " Previous clips are kept."
+            requiresBatchAction = true
+            return
+        }
         EmojiAliases.shared.reload()
         if sharedHistory {
             guard store.importHistory(items) else {
@@ -199,6 +276,14 @@ final class CaptureMonitor: NSObject, ObservableObject {
             }
         } else {
             let transfer = HistoryTransfer(items: items, emojiAliases: EmojiAliases.shared.values, origin: "app", deletions: nil)
+            // A bounded raw text batch can still expand under JSON escaping. Check the
+            // actual entire transfer size before writing the system clipboard.
+            guard let payload = try? JSONEncoder().encode(transfer),
+                  payload.count <= FloatingCaptureBatch.maximumEncodedBytes else {
+                errorMessage = "Batch is too large to transfer safely. Remove clips and try again."
+                requiresBatchAction = true
+                return
+            }
             guard let count = clipboard.writeTransfer(transfer) else {
                 errorMessage = "Could not verify the clipboard transfer. Your captured clips are still here."
                 return
@@ -206,9 +291,20 @@ final class CaptureMonitor: NSObject, ObservableObject {
             lastChange = count
             blockedChange = nil
         }
-        errorMessage = nil
-        if !items.isEmpty { transferPrepared = true }
-        persistSession()
+        // Emoji-only transfers intentionally leave the batch flag unchanged.
+        guard !items.isEmpty else { errorMessage = nil; return }
+        var next = committedBatch
+        next.transferPrepared = true
+        do {
+            try commit(next)
+            errorMessage = nil
+        } catch {
+            // Transfer already succeeded. Do not claim otherwise or discard the source.
+            errorMessage = sharedHistory
+                ? "Clips sent to keyboard, but local batch status could not be saved. Previous clips are kept."
+                : "Clipboard transfer is prepared, but local batch status could not be saved. Previous clips are kept."
+            requiresBatchAction = true
+        }
     }
 
     private func renderFrame() {
@@ -230,7 +326,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
             title.draw(in: CGRect(x: 0, y: 105, width: width, height: 43), withAttributes: [.font: UIFont.systemFont(ofSize: 34, weight: .semibold), .foregroundColor: UIColor.white, .paragraphStyle: style])
             let subtitle = "\(items.count) captured" as NSString
             subtitle.draw(in: CGRect(x: 0, y: 157, width: width, height: 40), withAttributes: [.font: UIFont.systemFont(ofSize: 25, weight: .medium), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
-            let footer: NSString = playing && isActive ? "Capturing" : "Floating capture"
+            let footer: NSString = requiresBatchAction && !playing ? "Paused · Open ClipHistory" :
+                (playing && isActive ? "Capturing" : "Floating capture")
             footer.draw(in: CGRect(x: 0, y: 209, width: width, height: 35), withAttributes: [.font: UIFont.systemFont(ofSize: 20), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
         }
         var pixel: CVPixelBuffer?
@@ -269,15 +366,19 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         isStarting = false
         errorMessage = nil
-        // A completed prior batch is retained until the next actual session starts.
+        // Only a successful shared-container storage transfer is a confirmed import.
+        // Free-signing clipboard transfer is merely prepared, not known imported.
+        // Preserve such a batch until the user explicitly clears or removes it.
+        isActive = true
         if transferPrepared {
-            items.removeAll()
-            transferPrepared = false
-            persistSession()
+            var next = committedBatch
+            if sharedHistory { next = FloatingCaptureBatch() }
+            else { next.transferPrepared = false }
+            do { try commit(next) }
+            catch { pauseForBatchAction("Could not prepare a new session safely. Previous clips are kept.") }
         }
         lastChange = clipboard.changeCount
         blockedChange = nil
-        isActive = true
         updateTimer()
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
@@ -294,9 +395,19 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
         finishStartFailure(error.localizedDescription)
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
-        if playing && !self.playing { lastChange = clipboard.changeCount; blockedChange = nil }
+        if playing && !self.playing {
+            if hasUnreadableSession || committedBatch.limitProblem != nil {
+                pauseForBatchAction("Remove or explicitly clear the saved batch before resuming.")
+                return
+            }
+            lastChange = clipboard.changeCount
+            blockedChange = nil
+            requiresBatchAction = false
+            errorMessage = nil
+        }
         self.playing = playing
         pictureInPictureController.invalidatePlaybackState()
+        renderFrame()
     }
     func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
         CMTimeRange(start: .zero, duration: .positiveInfinity)
