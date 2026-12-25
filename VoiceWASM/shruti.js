@@ -1,6 +1,6 @@
 (() => {
  'use strict';
- let modelsPromise=null, busy=false, fallbackPromise=null;
+ let modelsPromise=null, busy=false, used=false, fallbackPromise=null;
  const send=(id,type,text)=>{try{window.webkit.messageHandlers.clipWasm.postMessage({id,type,text});}catch(_){}};
  const label=x=>{const s=document.getElementById("status");if(s)s.textContent=x;};
  function copyChunks(bundle,bytes,offset=0) {
@@ -92,6 +92,7 @@
        const end=Math.min(pcm.length,quiet+1600);
        parts.push({pcm:pcm.slice(cursor,end),activeDuration:(quiet-cursor)/16000});
        cursor=Math.max(0,i-1600);
+       if(parts.length>=3)break;
      }
      quiet=-1;
    }
@@ -100,13 +101,16 @@
    return parts;
  }
  function runModel(model,pcm) {
-   const {M,lang}=model, p=M._malloc(pcm.byteLength), out=M._malloc(65536);
+   const {M,lang}=model, cap=Math.max(65536,Math.ceil(pcm.length/16000)*4096+16384);
+   const p=M._malloc(pcm.byteLength), out=M._malloc(cap);
    try {
      if(!p||!out)throw Error("Not enough memory to transcribe.");
-     M.HEAPU8.set(new Uint8Array(pcm.buffer),p);
-     const n=M._needle_transcribe(p,pcm.length,0,0,1,out,65536);
+     // Copy only this view, not the entire source backing buffer after trim.
+     M.HEAPU8.set(new Uint8Array(pcm.buffer,pcm.byteOffset,pcm.byteLength),p);
+     const n=M._needle_transcribe(p,pcm.length,0,0,1,out,cap);
      if(n<0)throw Error(M.UTF8ToString(M._needle_last_error()));
-     const r=JSON.parse(M.UTF8ToString(out));
+     if(n===0||n>=cap)throw Error("Offline voice response incomplete.");
+     const r=JSON.parse(M.UTF8ToString(out,n));
      if(typeof r.text!=="string"||!Array.isArray(r.words)||!r.words.length)return null;
      const words=r.words.filter(w=>typeof w.word==="string"&&Number.isFinite(w.probability)&&Number.isFinite(w.end)&&Number.isFinite(w.start));
      if(words.length!==r.words.length)return null;
@@ -154,7 +158,10 @@
      for(const src of ["clip-voice.js","clip-model.js","infer.js"])await new Promise((resolve,reject)=>{
        const s=document.createElement("script");s.src=src;s.onload=resolve;s.onerror=()=>reject(Error("Offline voice fallback unavailable."));document.head.appendChild(s);
      });
-     return {prepare:window.clipWasmPrepare,run:window.clipWasmRun};
+     const fallback={prepare:window.clipWasmPrepare,run:window.clipWasmRun};
+     // Keep the outer one-session guard even after loading the legacy script.
+     window.clipWasmPrepare=prepare;window.clipWasmRun=run;
+     return fallback;
    })();
    return fallbackPromise;
  }
@@ -166,8 +173,8 @@
    }
  };
  const run=async(id,encodedPCM,language="auto")=>{
-   if(busy)return;
-   busy=true;
+   if(busy||used)return;
+   used=true;busy=true;
    try{
      label("Transcribing offline…");
      const {pcm,activeDuration}=parsePCM(encodedPCM);
