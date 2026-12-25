@@ -184,6 +184,6 @@ jobs:
           
 
           bash scripts/prepare-shruti-assets.sh
-          node Tests/ShrutiPageTest.cjs benchmark
           swiftc -framework AppKit -framework WebKit Tests/ShrutiWebKitSmoke.swift -o benchmark/shruti-webkit
           benchmark/shruti-webkit benchmark/english.pcm
+          node Tests/ShrutiPageTest.cjs benchmark
