@@ -1,0 +1,25 @@
+const fs = require('fs');
+const assert = require('assert');
+const factory = require('../VoiceWASMAssets/clip-voice.js');
+(async () => {
+ const module = await factory({print:()=>{},printErr:()=>{}});
+ assert(module.FS && module.ccall && module._malloc);
+ module.FS.writeFile('/voice.bin',fs.readFileSync('VoiceAssets/ggml-tiny-q5_1.bin'));
+ const raw = fs.readFileSync(process.argv[2]);
+ assert(raw.length % 2 === 0);
+ const ptr = module._malloc(raw.length);
+ assert(ptr);
+ module.HEAPU8.set(raw,ptr);
+ const start = Date.now();
+ const status=module.ccall('clip_transcribe','number',['number','number','string'],[ptr,raw.length/2,'en']);
+ const result=module.ccall('clip_result','string',[],[]).trim();
+ module._free(ptr);
+ console.log('Transcription:',result,'elapsed ms:',Date.now()-start);
+ assert.strictEqual(status,0);
+ assert.strictEqual(result.toLowerCase().replace(/[.!?]+$/,''),'please send the blue report tomorrow');
+ const silence=module._malloc(32000);
+ module.HEAPU8.fill(0,silence,silence+32000);
+ assert.notStrictEqual(module.ccall('clip_transcribe','number',['number','number','string'],[silence,16000,'en']),0);
+ module._free(silence);
+ console.log('PASS: single-thread actual WASM, speech and silence; no network or SharedArrayBuffer');
+})().catch(error=>{console.error(error);process.exit(1)});
