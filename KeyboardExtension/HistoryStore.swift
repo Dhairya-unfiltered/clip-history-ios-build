@@ -75,15 +75,15 @@ final class HistoryStore {
     private func lockDatabase(exclusive: Bool) throws -> Int32 {
         guard let url = databaseURL else { throw StoreError.unavailable }
         let path = url.path + ".lock"
-        let fd = Darwin.open(path, O_CREAT | O_RDWR, mode_t(0o600))
+        // BSD open acquires the advisory file lock atomically. Closing the
+        // descriptor releases it; unlike POSIX record locks it is per-open.
+        let flags = O_CREAT | O_RDWR | O_NONBLOCK | (exclusive ? O_EXLOCK : O_SHLOCK)
+        let fd = Darwin.open(path, flags, mode_t(0o600))
         guard fd >= 0 else { throw StoreError.unavailable }
-        guard Darwin.flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
-            Darwin.close(fd); throw StoreError.unavailable
-        }
         return fd
     }
     private func unlockDatabase(_ fd: Int32) {
-        if fd >= 0 { _ = Darwin.flock(fd, LOCK_UN); _ = Darwin.close(fd) }
+        if fd >= 0 { _ = Darwin.close(fd) }
     }
     private func closeConnection() {
         if let connection = connection { sqlite3_close_v2(connection) }
