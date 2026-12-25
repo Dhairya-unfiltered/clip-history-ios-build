@@ -151,7 +151,7 @@ final class VoiceRecorder: ObservableObject {
             complete(.failure(RecordingError.modelUnavailable), token: token)
             return
         }
-        let finish: (Result<String, Error>) -> Void = { [weak self] result in
+        let finish: (Result<VoiceRecognitionResult, Error>) -> Void = { [weak self] result in
             self?.complete(result, token: token)
         }
         if warmStarted {
@@ -161,15 +161,15 @@ final class VoiceRecorder: ObservableObject {
         }
     }
 
-    private func complete(_ result: Result<String, Error>, token: UUID) {
+    private func complete(_ result: Result<VoiceRecognitionResult, Error>, token: UUID) {
         guard generation == token else { return }
         webVoice.cancel()
         warmStarted = false
         processing = false
         switch result {
-        case .success(let text):
-            transcript = text
-            status = "Review your text."
+        case .success(let recognition):
+            transcript = recognition.text
+            status = recognition.reviewReason ?? "Review your text."
         case .failure(let error):
             status = error.localizedDescription
         }
@@ -222,8 +222,8 @@ final class VoiceRecorder: ObservableObject {
         try file.read(into: buffer)
         guard let channel = buffer.floatChannelData?[0], buffer.frameLength >= 5600 else { throw RecordingError.empty }
         let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
-        let rms = sqrt(samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(samples.count))
-        guard rms.isFinite && rms > 0.001 else { throw RecordingError.empty }
+        // The shared offline engine performs the same conservative silence check for both
+        // keyboard and app. Do not reject quiet recordings using a stricter second threshold.
         return samples
     }
 }
