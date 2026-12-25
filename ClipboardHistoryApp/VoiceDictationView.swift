@@ -3,7 +3,6 @@ import AVFoundation
 
 @MainActor
 final class VoiceRecorder: ObservableObject {
-    @Published var language: VoiceLanguage = .english
     @Published var transcript = ""
     @Published private(set) var recording = false
     @Published private(set) var processing = false
@@ -15,13 +14,38 @@ final class VoiceRecorder: ObservableObject {
     private var work: Task<Void, Never>?
     private var cancellation: VoiceSpeechEngine.Cancellation?
     private var generation = UUID()
+    private var warmWork: Task<Void, Never>?
+    private var warmCancellation: VoiceSpeechEngine.Cancellation?
 
     var busy: Bool { recording || processing || requestingPermission }
     var hasModel: Bool { Bundle.main.url(forResource: "ggml-small-q5_1", withExtension: "bin") != nil }
 
+    // Model I/O happens off the UI thread, while this view is open. Successful
+    // prewarm eliminates loading the model from the post-recording wait.
+    func prewarm() {
+        guard warmWork == nil,
+              let model = Bundle.main.url(forResource: "ggml-small-q5_1", withExtension: "bin") else { return }
+        let flag = VoiceSpeechEngine.Cancellation()
+        warmCancellation = flag
+        warmWork = Task { 
+            await Task.detached(priority: .userInitiated) {
+                try? VoiceSpeechEngine.prewarm(model: model, cancellation: flag)
+            }.value
+        }
+    }
+
+    func releaseModel() {
+        warmCancellation?.cancel()
+        warmWork?.cancel()
+        warmCancellation = nil
+        warmWork = nil
+        Task.detached(priority: .utility) { VoiceSpeechEngine.releaseWarmModel() }
+    }
+
     func start() {
         guard !busy else { return }
         guard hasModel else { status = "Offline model missing. Reinstall the full IPA."; return }
+        prewarm()
         requestingPermission = true
         status = "Checking microphone permission…"
         generation = UUID()
@@ -87,7 +111,6 @@ final class VoiceRecorder: ObservableObject {
             status = "Offline model missing. Reinstall the full IPA."
             return
         }
-        let selectedLanguage = language
         let token = generation
         let flag = VoiceSpeechEngine.Cancellation()
         cancellation = flag
@@ -97,7 +120,7 @@ final class VoiceRecorder: ObservableObject {
             let result = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
                 defer { try? FileManager.default.removeItem(at: url) }
                 return Result {
-                    try VoiceSpeechEngine.transcribe(file: url, model: model, language: selectedLanguage, cancellation: flag)
+                    try VoiceSpeechEngine.transcribe(file: url, model: model, language: .automatic, cancellation: flag)
                 }
             }.value
             guard let self = self, self.generation == token else { return }
@@ -132,7 +155,7 @@ final class VoiceRecorder: ObservableObject {
     func send() {
         guard !busy else { return }
         status = VoiceTransfer.send(transcript)
-            ? "Sent. Return to your text field and tap the ClipHistory mic within 5 minutes."
+            ? "Sent. Return to your text field and tap Paste in the ClipHistory keyboard within 5 minutes."
             : "Couldn't send this text. Ensure it isn't empty or too long."
     }
 }
@@ -148,17 +171,12 @@ struct VoiceDictationView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     Label("Offline voice typing", systemImage: "waveform")
                         .font(.title2.weight(.semibold))
-                    Text("Record here, then send your transcript to the keyboard. The model is included in this app. Nothing is uploaded.")
+                    Text("Record in English, Hindi or Gujarati without selecting a language. Hindi and Gujarati are written with Roman letters. Nothing is uploaded.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Picker("Language", selection: $model.language) {
-                        ForEach(VoiceLanguage.allCases) { language in
-                            Text(language.title).tag(language)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .disabled(model.busy)
+                    Label("Auto language • English, Hindi, Gujarati", systemImage: "globe")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                     HStack(spacing: 12) {
                         Button {
                             if model.recording { model.stop() } else { model.start() }
@@ -198,7 +216,7 @@ struct VoiceDictationView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text("Hinglish and Gujlish use native-to-English-letter transliteration. Review mixed-language words and names before inserting.")
+                    Text("Speech recognition and Roman spellings may vary, especially when languages switch within a sentence. Review names before inserting.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -206,15 +224,17 @@ struct VoiceDictationView: View {
             }
             .navigationTitle("Voice")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { model.cancel(); dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { model.cancel(); model.releaseModel(); dismiss() } } }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .background { model.cancel() }
+            if phase == .background { model.cancel(); model.releaseModel() }
+            if phase == .active { model.prewarm() }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notice in
             let raw = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if raw == AVAudioSession.InterruptionType.began.rawValue { model.cancel() }
         }
-        .onDisappear { model.cancel() }
+        .onAppear { model.prewarm() }
+        .onDisappear { model.cancel(); model.releaseModel() }
     }
 }
