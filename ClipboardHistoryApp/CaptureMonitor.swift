@@ -24,6 +24,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
     private var captureTimer: Timer?
     private var foreground = false
     private var lastChange: Int?
+    private var blockedChange: Int?
+    private let clipboard = UIKitClipboardPort()
     private var playing = true
 
     override init() {
@@ -159,21 +161,28 @@ final class CaptureMonitor: NSObject, ObservableObject {
     }
 
     private func captureIfChanged() {
-        // The app is not another clipboard manager: collect only inside an active PiP session.
         guard isActive, playing, controller?.isPictureInPictureSuspended != true else { return }
-        let board = UIPasteboard.general
-        let change = board.changeCount
-        guard change != lastChange else { return }
-        lastChange = change
-        // Never recapture the local transfer itself or inspect the clipboard before PiP starts.
-        guard !board.contains(pasteboardTypes: [HistoryStore.transferType]),
-              board.hasStrings || board.hasURLs,
-              let text = board.string ?? board.url?.absoluteString, !text.isEmpty else { return }
-        if items.first?.text == text { return }
-        items.removeAll { $0.text == text }
-        items.insert(HistoryItem(id: UUID(), text: text, capturedAt: Date()), at: 0)
-        transferPrepared = false
-        persistSession()
+        let current = clipboard.changeCount
+        guard current != lastChange, current != blockedChange else { return }
+        let snapshot = clipboard.read()
+        switch snapshot.content {
+        case .text(let text) where !text.isEmpty:
+            var batch = HistoryState(items: items)
+            batch.capture(text)
+            items = batch.items
+            transferPrepared = false
+            lastChange = snapshot.count
+            blockedChange = nil
+            persistSession()
+        case .unavailable:
+            // Respect a denied read; no repeated permission prompts for one copy.
+            blockedChange = snapshot.count
+        case .unstable: break
+        default:
+            // Never import a keyboard transfer or capture unsupported content.
+            lastChange = snapshot.count
+            blockedChange = nil
+        }
     }
 
     func remove(_ ids: Set<UUID>) {
@@ -184,17 +193,20 @@ final class CaptureMonitor: NSObject, ObservableObject {
     func exportToKeyboard() {
         EmojiAliases.shared.reload()
         if sharedHistory {
-            store.importHistory(items)
+            guard store.importHistory(items) else {
+                errorMessage = "Could not save the transfer. Your captured clips are still here."
+                return
+            }
         } else {
             let transfer = HistoryTransfer(items: items, emojiAliases: EmojiAliases.shared.values, origin: "app", deletions: nil)
-            guard let data = try? JSONEncoder().encode(transfer) else { return }
-            let board = UIPasteboard.general
-            var entry: [String: Any] = [HistoryStore.transferType: data]
-            // Keep the last ordinary copied text available for ordinary Paste.
-            if let first = items.first { entry[UTType.utf8PlainText.identifier] = first.text }
-            board.setItems([entry], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)])
-            lastChange = board.changeCount
+            guard let count = clipboard.writeTransfer(transfer) else {
+                errorMessage = "Could not verify the clipboard transfer. Your captured clips are still here."
+                return
+            }
+            lastChange = count
+            blockedChange = nil
         }
+        errorMessage = nil
         if !items.isEmpty { transferPrepared = true }
         persistSession()
     }
@@ -263,7 +275,8 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
             transferPrepared = false
             persistSession()
         }
-        lastChange = UIPasteboard.general.changeCount
+        lastChange = clipboard.changeCount
+        blockedChange = nil
         isActive = true
         updateTimer()
     }
@@ -281,7 +294,7 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
         finishStartFailure(error.localizedDescription)
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
-        if playing && !self.playing { lastChange = UIPasteboard.general.changeCount }
+        if playing && !self.playing { lastChange = clipboard.changeCount; blockedChange = nil }
         self.playing = playing
         pictureInPictureController.invalidatePlaybackState()
     }

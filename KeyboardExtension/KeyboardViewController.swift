@@ -26,7 +26,21 @@ final class KeyboardViewController: UIInputViewController {
     private var moreSymbols = false
     private var timer: Timer?
     private var deleteTimer: Timer?
-    private var lastCount: Int? = UserDefaults.standard.object(forKey: "keyboard-last-pasteboard-count") as? Int
+    private let clipboard = UIKitClipboardPort()
+    private var presentation = HistoryPresentation()
+    private var pendingRowTap: HistoryItem?
+    private var letterKeys: [(UIButton, Character)] = []
+    private weak var shiftKeyButton: UIButton?
+    private var notice: UILabel?
+    private var noticeWork: DispatchWorkItem?
+    private lazy var engine = ClipboardEngine(
+        store: store,
+        handledCount: UserDefaults.standard.object(forKey: "keyboard-last-pasteboard-count") as? Int,
+        onHandled: { count in UserDefaults.standard.set(count, forKey: "keyboard-last-pasteboard-count") },
+        onAliases: { [weak self] aliases in
+            self?.emojiAliases.replace(aliases)
+            if self?.panel == .emoji { self?.refreshEmojiResults() }
+        })
     private var dragX: CGFloat = 0
     private var copyButton: UIButton?
     private let emojiCatalog = EmojiCatalog.shared
@@ -105,7 +119,7 @@ final class KeyboardViewController: UIInputViewController {
 
         table.dataSource = self
         table.delegate = self
-        table.register(UITableViewCell.self, forCellReuseIdentifier: "clip")
+        table.register(ClipHistoryCell.self, forCellReuseIdentifier: "clip")
         table.backgroundColor = .clear
         table.rowHeight = UITableView.automaticDimension
         table.estimatedRowHeight = 54
@@ -124,11 +138,12 @@ final class KeyboardViewController: UIInputViewController {
         refreshHistory()
         captureIfChanged()
         applyAutoCapitalization()
-        if panel == .keys { show(.keys) }
+        if panel == .keys { refreshLetterKeys() }
         timer?.invalidate()
         let t = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in
             self?.captureIfChanged()
             if self?.panel == .history { self?.refreshHistory() }
+            self?.updateActions()
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -140,6 +155,10 @@ final class KeyboardViewController: UIInputViewController {
         timer?.invalidate(); timer = nil
         stopDeleting()
         hidePreview()
+        pendingRowTap = nil
+        noticeWork?.cancel()
+        notice?.removeFromSuperview()
+        notice = nil
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
@@ -165,8 +184,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func updateActions() {
-        copyButton?.isEnabled = hasFullAccess && !(textDocumentProxy.selectedText ?? "").isEmpty
-        pasteButton.isEnabled = hasFullAccess
+        copyButton?.isEnabled = ClipboardEngine.copyEnabled(access: hasFullAccess, selection: hasFullAccess ? textDocumentProxy.selectedText : nil)
+        pasteButton.isEnabled = ClipboardEngine.pasteEnabled(access: hasFullAccess, hasText: hasFullAccess && clipboard.canPasteText)
         lettersButton.backgroundColor = panel == .keys ? .tertiarySystemFill : .clear
         clipboardButton.backgroundColor = panel == .history ? .tertiarySystemFill : .clear
         editButton.isHidden = panel != .history
@@ -177,69 +196,88 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func captureIfChanged() {
-        guard hasFullAccess else { return }
-        let board = UIPasteboard.general
-        let count = board.changeCount
-        guard count != lastCount else { return }
-        lastCount = count
-        UserDefaults.standard.set(count, forKey: "keyboard-last-pasteboard-count")
-        if board.contains(pasteboardTypes: [HistoryStore.transferType]),
-           let data = board.data(forPasteboardType: HistoryStore.transferType) {
-            if let transfer = try? JSONDecoder().decode(HistoryTransfer.self, from: data) {
-                if transfer.origin != "keyboard" {
-                    store.importHistory(transfer.items, deleted: transfer.deletions ?? [:])
-                    emojiAliases.replace(transfer.emojiAliases)
-                }
-                if panel == .emoji { refreshEmojiResults() }
-            } else if let rows = try? JSONDecoder().decode([HistoryItem].self, from: data) {
-                store.importHistory(rows)
-            }
-            table.reloadData()
-            refreshHistory()
-            return
-        }
-        guard board.hasStrings || board.hasURLs,
-              let text = board.string ?? board.url?.absoluteString, !text.isEmpty else { return }
-        store.capture(text)
-        table.reloadData()
-        refreshHistory()
+        let result = engine.poll(access: hasFullAccess, clipboard: clipboard)
+        if result == .captured || result == .imported { refreshHistory() }
+        else if result == .storageFailed { showFailure(result.failureMessage ?? "History storage unavailable.") }
     }
 
     private func pasteText() {
-        guard hasFullAccess else { return }
-        let board = UIPasteboard.general
-        guard let text = board.string ?? board.url?.absoluteString, !text.isEmpty else { return }
-        UIDevice.current.playInputClick()
-        feedback.selectionChanged()
-        textDocumentProxy.insertText(text)
-        // Import a prepared floating batch without making the current item the only saved clip.
-        captureIfChanged()
-    }
-
-    private func copyText() {
-        guard hasFullAccess, let text = textDocumentProxy.selectedText, !text.isEmpty else { return }
-        UIPasteboard.general.string = text
-        lastCount = UIPasteboard.general.changeCount
-        UserDefaults.standard.set(UIPasteboard.general.changeCount, forKey: "keyboard-last-pasteboard-count")
-        store.capture(text)
+        let result = engine.paste(access: hasFullAccess, clipboard: clipboard) { [weak self] text in
+            self?.textDocumentProxy.insertText(text)
+        }
+        if result == .pasted || result == .pastedNotSaved {
+            UIDevice.current.playInputClick()
+            feedback.selectionChanged()
+        }
+        if let failure = result.failureMessage { showFailure(failure) }
         refreshHistory()
     }
 
-    private func refreshHistory() {
-        let old = store.items
-        store.reload()
-        selected.formIntersection(Set(store.items.map(\.id)))
-        if old != store.items || table.numberOfRows(inSection: 0) != store.items.count {
-            table.reloadData()
+    private func copyText() {
+        let result = engine.copy(access: hasFullAccess,
+                                 selection: hasFullAccess ? textDocumentProxy.selectedText : nil,
+                                 clipboard: clipboard)
+        if result == .copied || result == .copiedNotSaved {
+            UIDevice.current.playInputClick()
+            feedback.selectionChanged()
         }
-        empty.isHidden = !store.items.isEmpty
-        empty.text = hasFullAccess ? "Copy text to start your history" : "Enable Full Access to save copied text"
+        if let failure = result.failureMessage { showFailure(failure) }
+        refreshHistory()
+    }
+
+    private func showFailure(_ message: String) {
+        noticeWork?.cancel()
+        notice?.removeFromSuperview()
+        let label = UILabel()
+        label.text = message
+        label.numberOfLines = 3
+        label.textAlignment = .center
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = .label
+        label.backgroundColor = .secondarySystemGroupedBackground
+        label.layer.cornerRadius = 10
+        label.clipsToBounds = true
+        label.isUserInteractionEnabled = false
+        label.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 16),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -16),
+            label.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -48),
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
+            label.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+        notice = label
+        UIAccessibility.post(notification: .announcement, argument: message)
+        let work = DispatchWorkItem { [weak self, weak label] in
+            label?.removeFromSuperview()
+            if self?.notice === label { self?.notice = nil }
+        }
+        noticeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8, execute: work)
+    }
+
+    private func refreshHistory(force: Bool = false) {
+        _ = store.reload()
+        selected.formIntersection(Set(store.items.map(\.id)))
+        // Keep a consistent immutable snapshot until a drag/tap has finished.
+        // A recopy that keeps the same row count still changes the snapshot.
+        if force || (!table.isTracking && !table.isDragging && !table.isDecelerating && pendingRowTap == nil) {
+            if presentation.update(store.items) || force { table.reloadData() }
+        }
+        empty.isHidden = !presentation.rows.isEmpty
+        empty.text = !hasFullAccess ? "Enable Full Access to save copied text" :
+            (store.lastError == nil ? "Copy text to start your history" : "History is temporarily unavailable")
         updateActions()
     }
 
     private func show(_ newPanel: Panel) {
         stopDeleting()
         hidePreview()
+        pendingRowTap = nil
+        letterKeys.removeAll()
+        shiftKeyButton = nil
         if newPanel != .emoji { emojiSearching = false; emojiQuery = "" }
         if newPanel != .history { selecting = false; selected.removeAll() }
         panel = newPanel
@@ -249,9 +287,8 @@ final class KeyboardViewController: UIInputViewController {
         case .emoji: buildEmoji()
         case .history:
             bodyStack.addArrangedSubview(table)
-            table.reloadData()
             bodyStack.addArrangedSubview(bottomRow(history: true))
-            refreshHistory()
+            refreshHistory(force: true)
         }
         updateActions()
     }
@@ -282,7 +319,7 @@ final class KeyboardViewController: UIInputViewController {
             self.feedback.selectionChanged()
             self.feedback.prepare()
             b.backgroundColor = .systemGray3
-            if pop { self.showPreview(title, over: b) }
+            if pop { self.showPreview(b.currentTitle ?? title, over: b) }
         }, for: .touchDown)
         b.addAction(UIAction { [weak self, weak b] _ in
             self?.hidePreview()
@@ -360,7 +397,7 @@ final class KeyboardViewController: UIInputViewController {
         if panel == .keys && !symbols && !capsLock {
             let oldShift = shift
             applyAutoCapitalization()
-            if oldShift != shift { show(.keys) }
+            if oldShift != shift { refreshLetterKeys() }
         }
     }
 
@@ -369,8 +406,13 @@ final class KeyboardViewController: UIInputViewController {
         let second = symbols ? (moreSymbols ? "_\\|~<>€£¥" : "-/:;()$&@") : "asdfghjkl"
         let third = symbols ? (moreSymbols ? ".,?!'\u{0022}:" : ".,?!'\u{0022}") : "zxcvbnm"
         let make: (Character) -> UIButton = { [weak self] c in
-            let value = self?.shift == true && self?.symbols == false ? String(c).uppercased() : String(c)
-            return self?.key(value) { [weak self] in self?.type(value) } ?? UIButton()
+            guard let self = self else { return UIButton() }
+            let button = self.key(self.displayCharacter(c)) { [weak self] in
+                guard let self = self else { return }
+                self.type(self.displayCharacter(c))
+            }
+            if !self.symbols { self.letterKeys.append((button, c)) }
+            return button
         }
         bodyStack.addArrangedSubview(row(first.map(make)))
         let middle = row(second.map(make))
@@ -382,6 +424,7 @@ final class KeyboardViewController: UIInputViewController {
         let shiftKey = key(symbols ? (moreSymbols ? "123" : "#+=") : "Shift",
                            icon: symbols ? nil : (capsLock ? "capslock.fill" : shift ? "shift.fill" : "shift"),
                            special: true) { [weak self] in self?.toggleShift() }
+        shiftKeyButton = shiftKey
         let thirdRow = row([shiftKey] + third.map(make) + [backspace()], equal: true)
         bodyStack.addArrangedSubview(thirdRow)
         let bottom = bottomRow(history: false)
@@ -393,15 +436,24 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    private func displayCharacter(_ c: Character) -> String {
+        shift && !symbols ? String(c).uppercased() : String(c)
+    }
+
+    private func refreshLetterKeys() {
+        guard panel == .keys, !symbols else { return }
+        for (button, c) in letterKeys { button.setTitle(displayCharacter(c), for: .normal) }
+        shiftKeyButton?.setImage(UIImage(systemName: capsLock ? "capslock.fill" : shift ? "shift.fill" : "shift"), for: .normal)
+    }
+
     private func toggleShift() {
-        if symbols { moreSymbols.toggle() }
-        else {
-            let now = Date()
-            if now.timeIntervalSince(lastShiftTap) < 0.35 && shift { capsLock = true }
-            else { shift.toggle(); capsLock = false }
-            lastShiftTap = now
-        }
-        show(.keys)
+        if symbols { moreSymbols.toggle(); show(.keys); return }
+        let now = Date()
+        if capsLock { capsLock = false; shift = false; lastShiftTap = .distantPast }
+        else if now.timeIntervalSince(lastShiftTap) < 0.35 {
+            capsLock = true; shift = true; lastShiftTap = .distantPast
+        } else { shift.toggle(); lastShiftTap = now }
+        refreshLetterKeys()
     }
 
     private func buildEmoji() {
@@ -554,7 +606,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func backspace() -> UIButton {
-        let b = key("Backspace", icon: "delete.left", special: true) { [weak self] in self?.textDocumentProxy.deleteBackward() }
+        let b = key("Backspace", icon: "delete.left", special: true) { [weak self] in self?.deleteCharacter() }
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(holdDelete(_:)))
         hold.minimumPressDuration = 0.35
         b.addGestureRecognizer(hold)
@@ -564,8 +616,8 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func holdDelete(_ gesture: UILongPressGestureRecognizer) {
         if gesture.state == .began {
             stopDeleting()
-            textDocumentProxy.deleteBackward()
-            let t = Timer(timeInterval: 0.085, repeats: true) { [weak self] _ in self?.textDocumentProxy.deleteBackward() }
+            deleteCharacter()
+            let t = Timer(timeInterval: 0.085, repeats: true) { [weak self] _ in self?.deleteCharacter() }
             RunLoop.main.add(t, forMode: .common)
             deleteTimer = t
         } else if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
@@ -573,26 +625,44 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    private func deleteCharacter() {
+        textDocumentProxy.deleteBackward()
+        if panel == .keys && !symbols && !capsLock {
+            applyAutoCapitalization()
+            refreshLetterKeys()
+        }
+    }
+
     private func stopDeleting() { deleteTimer?.invalidate(); deleteTimer = nil }
 
     private func toggleSelection() {
         if selecting && !selected.isEmpty {
-            store.remove(ids: selected)
+            guard store.remove(ids: selected) else {
+                showFailure(ClipboardOutcome.storageFailed.failureMessage ?? "Could not delete clips.")
+                return
+            }
             selected.removeAll()
             selecting = false
-            table.reloadData()
         } else { selecting.toggle(); selected.removeAll() }
-        table.reloadData()
-        refreshHistory()
+        refreshHistory(force: true)
+    }
+}
+
+private final class ClipHistoryCell: UITableViewCell {
+    var representedItem: HistoryItem?
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        representedItem = nil
     }
 }
 
 extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
-    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { store.items.count }
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { presentation.rows.count }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "clip", for: indexPath)
-        let item = store.items[indexPath.row]
+        let cell = tableView.dequeueReusableCell(withIdentifier: "clip", for: indexPath) as! ClipHistoryCell
+        guard let item = presentation.row(at: indexPath.row) else { return cell }
+        cell.representedItem = item
         var content = cell.defaultContentConfiguration()
         content.text = item.text
         content.textProperties.numberOfLines = 2
@@ -600,20 +670,37 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
         cell.contentConfiguration = content
         cell.backgroundColor = .clear
         cell.accessoryType = selecting && selected.contains(item.id) ? .checkmark : .none
-        cell.accessibilityHint = selecting ? "Select for deletion" : "Insert at cursor"
+        cell.accessibilityHint = selecting ? "Select for deletion" : "Insert full text at cursor"
         return cell
     }
 
+    private func boundItem(at indexPath: IndexPath, in tableView: UITableView) -> HistoryItem? {
+        (tableView.cellForRow(at: indexPath) as? ClipHistoryCell)?.representedItem
+    }
+
+    func tableView(_ tableView: UITableView, didHighlightRowAt indexPath: IndexPath) {
+        pendingRowTap = boundItem(at: indexPath, in: tableView)
+    }
+
+    func tableView(_ tableView: UITableView, didUnhighlightRowAt indexPath: IndexPath) {
+        let pending = pendingRowTap
+        DispatchQueue.main.async { [weak self] in
+            if self?.pendingRowTap == pending { self?.pendingRowTap = nil }
+        }
+    }
+
     func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard !selecting, store.items.indices.contains(indexPath.row) else { return nil }
-        let id = store.items[indexPath.row].id
+        guard !selecting, let item = boundItem(at: indexPath, in: tableView) else { return nil }
+        let id = item.id
         let action = UIContextualAction(style: .destructive, title: "Delete") { [weak self] _, _, complete in
             guard let self = self else { complete(false); return }
-            self.store.remove(ids: [id])
+            guard self.store.remove(ids: [id]) else {
+                complete(false); self.showFailure(ClipboardOutcome.storageFailed.failureMessage ?? "Could not delete clip."); return
+            }
             self.selected.remove(id)
-            tableView.reloadData()
-            self.refreshHistory()
+            self.pendingRowTap = nil
             complete(true)
+            DispatchQueue.main.async { [weak self] in self?.refreshHistory(force: true) }
         }
         action.image = UIImage(systemName: "trash")
         let config = UISwipeActionsConfiguration(actions: [action])
@@ -622,21 +709,33 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        let displayed = pendingRowTap ?? boundItem(at: indexPath, in: tableView)
+        pendingRowTap = nil
         tableView.deselectRow(at: indexPath, animated: true)
-        guard store.items.indices.contains(indexPath.row) else { return }
-        let item = store.items[indexPath.row]
+        guard let displayed = displayed, store.reload(),
+              let item = HistoryPresentation.resolve(displayed, in: store.items) else {
+            showFailure("Clip changed or was removed. Select it again.")
+            refreshHistory(force: true)
+            return
+        }
         if selecting {
             if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
-            tableView.reloadRows(at: [indexPath], with: .none)
-            updateActions()
+            refreshHistory(force: true)
         } else {
+            // Use the full exact string associated with the displayed cell, never
+            // the current positional index. No clipping or normalization.
             textDocumentProxy.insertText(item.text)
+            UIDevice.current.playInputClick()
+            feedback.selectionChanged()
+            refreshHistory()
         }
     }
 }
 
 private final class EmojiKeyCell: UICollectionViewCell {
     let label = UILabel()
+    var entry: EmojiEntry?
+    override func prepareForReuse() { super.prepareForReuse(); entry = nil }
     override init(frame: CGRect) {
         super.init(frame: frame)
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -663,15 +762,17 @@ extension KeyboardViewController: UICollectionViewDataSource, UICollectionViewDe
     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "emoji", for: indexPath) as! EmojiKeyCell
         let entry = emojiResults[indexPath.item]
+        cell.entry = entry
         cell.label.text = entry.emoji
         cell.accessibilityLabel = entry.name
         return cell
     }
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        guard emojiResults.indices.contains(indexPath.item) else { return }
+        guard let cell = collectionView.cellForItem(at: indexPath) as? EmojiKeyCell,
+              let entry = cell.entry else { return }
         UIDevice.current.playInputClick()
         feedback.selectionChanged()
-        textDocumentProxy.insertText(emojiResults[indexPath.item].emoji)
+        textDocumentProxy.insertText(entry.emoji)
         collectionView.deselectItem(at: indexPath, animated: false)
     }
     func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout,

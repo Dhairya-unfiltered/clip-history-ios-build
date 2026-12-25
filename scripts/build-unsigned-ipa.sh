@@ -10,6 +10,8 @@ IPA_PATH="$BUILD_DIR/ClipboardHistory-unsigned.ipa"
 
 cd "$ROOT_DIR"
 
+bash scripts/test-clipboard-core.sh
+
 rm -rf "$BUILD_DIR"
 swift scripts/generate-app-icon.swift ClipboardHistoryApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png
 xcodegen generate --spec "$ROOT_DIR/project.yml"

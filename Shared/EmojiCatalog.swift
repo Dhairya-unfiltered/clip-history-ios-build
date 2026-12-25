@@ -33,13 +33,6 @@ final class EmojiAliases {
     }
 }
 
-struct HistoryTransfer: Codable {
-    let items: [HistoryItem]
-    let emojiAliases: [String: String]
-    let origin: String?
-    let deletions: [String: Date]?
-}
-
 final class EmojiCatalog {
     static let shared = EmojiCatalog()
     let entries: [EmojiEntry]
@@ -49,8 +42,8 @@ final class EmojiCatalog {
         return String(folded.map { $0.isLetter || $0.isNumber ? $0 : " " })
             .split(separator: " ").map(String.init).joined(separator: " ")
     }
-    init() {
-        let data = Bundle.main.url(forResource: "EmojiCatalog", withExtension: "json").flatMap { try? Data(contentsOf: $0) }
+    init(data: Data? = nil, maxVersion: Double? = nil) {
+        let data = data ?? Bundle.main.url(forResource: "EmojiCatalog", withExtension: "json").flatMap { try? Data(contentsOf: $0) }
         let all = data.flatMap { try? JSONDecoder().decode([EmojiEntry].self, from: $0) } ?? [
             EmojiEntry(emoji: "😀", name: "grinning face", keywords: "happy smile laugh", version: 1),
             EmojiEntry(emoji: "❤️", name: "red heart", keywords: "love", version: 1),
@@ -60,7 +53,7 @@ final class EmojiCatalog {
         let maxEmoji: Double = os.majorVersion > 18 || (os.majorVersion == 18 && os.minorVersion >= 4) ? 16 :
             os.majorVersion > 17 || (os.majorVersion == 17 && os.minorVersion >= 4) ? 15.1 :
             os.majorVersion > 16 || (os.majorVersion == 16 && os.minorVersion >= 4) ? 15 : 14
-        entries = all.filter { $0.version <= maxEmoji }
+        entries = all.filter { $0.version <= (maxVersion ?? maxEmoji) }
         index = entries.map { entry in
             let terms = entry.keywords.components(separatedBy: "|").map(Self.normalize)
             let variant = entry.emoji.unicodeScalars.contains { (0x1F3FB...0x1F3FF).contains($0.value) }
@@ -98,7 +91,7 @@ final class EmojiCatalog {
                 }
             }
         }
-        return results.sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 > $1.0 }.prefix(limit).map { $0.2 }
+        return results.sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 > $1.0 }.prefix(max(0, limit)).map { $0.2 }
     }
     private static func editDistance(_ lhs: String, _ rhs: String) -> Int {
         let a = Array(lhs), b = Array(rhs)
