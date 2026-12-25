@@ -63,9 +63,16 @@
    if(first<0||last-first<1600)throw Error("No clear speech detected.");
    // Trim long leading/trailing silence, preserve a 100 ms pad around speech.
    const edge=0.4*16000;
-   const start=first>edge?Math.max(0,first-3200):0;
-   const end=pcm.length-last>edge?Math.min(pcm.length,last+3200):pcm.length;
-   const trimmed=pcm.subarray(start,end);
+   const start=pcm.length>=32000&&first>edge?Math.max(0,first-3200):0;
+   const end=pcm.length>=32000&&pcm.length-last>edge?Math.min(pcm.length,last+3200):pcm.length;
+   let trimmed=pcm.subarray(start,end);
+   // Needle's encoder has a minimum useful frame count. Preserve original
+   // context on very short recordings and zero pad to a safe 1.5 s input.
+   if(trimmed.length<24000){
+     const padded=new Float32Array(24000);
+     padded.set(trimmed,Math.floor((24000-trimmed.length)/2));
+     trimmed=padded;
+   }
    return {pcm:trimmed,activeDuration:(last-first)/16000};
  }
  // A long recording may switch between Gujarati and Hindi in separate
@@ -119,8 +126,19 @@
    // Identical output (typical shared English) is not ambiguous.
    const normalized=x=>x.toLowerCase().replace(/[\s.,!?]+/g,"");
    const same=b&&normalized(a.text)===normalized(b.text);
-   // Ordinary numbers/brands may be all Latin. Never route just by script or force English.
-   if(b&&!same&&a.score-b.score<0.08)
+   // Close-confidence alternatives differing only in equivalent English
+   // discourse words (yes/yeah, um/uh) do not require a whole new recording.
+   // Never normalize negation, quantities, names, or substantive content.
+   const filler=x=>normalized(x.replace(/\byeah\b/gi,"yes").replace(/\b(?:um|uh|ahh)\b/gi,""));
+   const equivalent=b&&a.language==="en"&&b.language==="en"&&
+     a.words.length>=8&&b.words.length>=8&&
+     a.score>Math.log(0.8)&&b.score>Math.log(0.8)&&
+     a.coverage>=activeDuration*0.65&&b.coverage>=activeDuration*0.65&&
+     filler(a.text)===filler(b.text);
+   // Short ambiguous conflicting scripts are particularly unreliable: our
+   // 1.5 s Indian-English test misrouted to Gujarati with a .089 score gap.
+   const margin=activeDuration<1.8&&b&&a.language!==b.language?0.12:0.08;
+   if(b&&!same&&!equivalent&&a.score-b.score<margin)
      throw Error("Could not confidently recognize the language. Try speaking again.");
    // Avoid silently inserting a partial or distinctly uncertain transcript.
    if(a.score<Math.log(0.55)||a.coverage<Math.max(0.06,activeDuration*0.65))
