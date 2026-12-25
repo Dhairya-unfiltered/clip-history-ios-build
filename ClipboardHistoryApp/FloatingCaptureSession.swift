@@ -126,7 +126,11 @@ final class FloatingCaptureStore {
                 guard data.count <= FloatingCaptureBatch.recoveryEncodedBytes,
                       let batch = try? JSONDecoder().decode(FloatingCaptureBatch.self, from: data),
                       batch.isStructurallyValid else { throw Failure.invalid }
-                return Loaded(batch: batch, notice: batch.limitProblem.map { _ in "Previous floating batch exceeds capture limits. Remove clips before starting a new capture." })
+                // A valid atomic file is authoritative; finish interrupted legacy cleanup.
+                defaults.removeObject(forKey: Self.sessionKey)
+                defaults.removeObject(forKey: Self.transferKey)
+                let excess = batch.limitProblem != nil || data.count > FloatingCaptureBatch.maximumEncodedBytes
+                return Loaded(batch: batch, notice: excess ? "Previous floating batch exceeds capture limits. Remove clips before starting a new capture." : nil)
             }
 
             // No file yet: migrate the older app encoded array and transfer flag.
@@ -141,7 +145,8 @@ final class FloatingCaptureStore {
             do {
                 // Never drop an old, recoverable oversized batch during app upgrade.
                 try save(batch, allowRecovery: true)
-                return Loaded(batch: batch, notice: batch.limitProblem.map { _ in "Previous floating batch exceeds capture limits. Remove clips before starting a new capture." })
+                let excess = batch.limitProblem != nil || legacy.count > FloatingCaptureBatch.maximumEncodedBytes
+                return Loaded(batch: batch, notice: excess ? "Previous floating batch exceeds capture limits. Remove clips before starting a new capture." : nil)
             } catch {
                 // Data remains in the legacy UserDefaults. Keep the decoded items visible,
                 // but any future change must succeed durably before the UI advances.
