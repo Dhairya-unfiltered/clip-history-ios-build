@@ -65,6 +65,30 @@
    const trimmed=pcm.slice(Math.max(0,first-1600),Math.min(pcm.length,last+1600));
    return {pcm:trimmed,activeDuration:(last-first)/16000};
  }
+ // A long recording may switch between Gujarati and Hindi in separate
+ // clauses. Split only on a genuine pause, not within a fluent sentence.
+ function segments(pcm,activeDuration) {
+   if(pcm.length<15*16000)return [{pcm,activeDuration}];
+   const block=160,minPause=0.65*16000,minPart=2*16000;
+   let peak=0;for(const x of pcm)peak=Math.max(peak,Math.abs(x));
+   const threshold=Math.max(0.0015,peak*0.025);
+   let cursor=0,quiet=-1;
+   const parts=[];
+   for(let i=0;i<pcm.length;i+=block) {
+     let e=0,n=Math.min(block,pcm.length-i);
+     for(let j=0;j<n;j++)e+=pcm[i+j]*pcm[i+j];
+     if(Math.sqrt(e/n)<threshold){if(quiet<0)quiet=i;continue;}
+     if(quiet>=0&&i-quiet>=minPause&&quiet-cursor>=minPart&&pcm.length-i>=minPart){
+       const end=Math.min(pcm.length,quiet+1600);
+       parts.push({pcm:pcm.slice(cursor,end),activeDuration:(quiet-cursor)/16000});
+       cursor=Math.max(0,i-1600);
+     }
+     quiet=-1;
+   }
+   if(!parts.length)return [{pcm,activeDuration}];
+   parts.push({pcm:pcm.slice(cursor),activeDuration:(pcm.length-cursor)/16000});
+   return parts;
+ }
  function runModel(model,pcm) {
    const {M,lang}=model, p=M._malloc(pcm.byteLength), out=M._malloc(65536);
    try {
@@ -93,7 +117,7 @@
    const normalized=x=>x.toLowerCase().replace(/[\s.,!?]+/g,"");
    const same=b&&normalized(a.text)===normalized(b.text);
    // Ordinary numbers/brands may be all Latin. Never route just by script or force English.
-   if(b&&!same&&a.language!==b.language&&a.score-b.score<0.08)
+   if(b&&!same&&a.score-b.score<0.08)
      throw Error("Could not confidently recognize the language. Try speaking again.");
    // Avoid silently inserting a partial or distinctly uncertain transcript.
    if(a.score<Math.log(0.55)||a.coverage<Math.max(0.06,activeDuration*0.65))
@@ -129,8 +153,10 @@
      let models;
      try{models=await prepareModels();}
      catch(error){const f=await loadFallback();return await f.run(id,encodedPCM,"auto");}
-     const rs=models.map(model=>runModel(model,pcm));
-     const text=choose(rs,activeDuration);
+     const text=segments(pcm,activeDuration).map(part=>{
+       const rs=models.map(model=>runModel(model,part.pcm));
+       return choose(rs,part.activeDuration);
+     }).join(" ");
      label("Voice ready");send(id,"result",text);
    }catch(error){label("Voice unavailable");send(id,"error",String(error.message||"Offline voice failed."));}
    finally{busy=false;}
