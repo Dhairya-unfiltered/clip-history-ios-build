@@ -160,7 +160,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
             style.alignment = .center
             let title: NSString = "Clip History"
             title.draw(in: CGRect(x: 0, y: 105, width: width, height: 43), withAttributes: [.font: UIFont.systemFont(ofSize: 34, weight: .semibold), .foregroundColor: UIColor.white, .paragraphStyle: style])
-            let subtitle: NSString = "\(items.count) saved"
+            let subtitle = "\(items.count) saved" as NSString
             subtitle.draw(in: CGRect(x: 0, y: 157, width: width, height: 40), withAttributes: [.font: UIFont.systemFont(ofSize: 25, weight: .medium), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
             let footer: NSString = playing ? "Floating clipboard" : "Paused"
             footer.draw(in: CGRect(x: 0, y: 209, width: width, height: 35), withAttributes: [.font: UIFont.systemFont(ofSize: 20), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
