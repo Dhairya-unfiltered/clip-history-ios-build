@@ -5,7 +5,7 @@ struct HistoryItem: Codable, Equatable, Identifiable {
     let id: UUID
     let text: String
     let capturedAt: Date
-    /// Only the display preview of an oversized legacy clip; never paste or transfer it.
+    /// Display-only row preview; resolve against durable storage before inserting full text.
     let previewOnly: Bool?
     let contentDigest: String?
     let contentBytes: Int?
@@ -306,7 +306,14 @@ final class ClipboardEngine {
         default: completion(save(read)); return // no storage in these cases
         }
         if pending.contains(read.count) { completion(.noChange); return }
-        guard pending.count < 16 && pendingBytes + min(payloadBytes, HistoryStore.maxTransferBytes + 1) <= HistoryStore.maxTransferBytes else {
+        if payloadBytes > HistoryStore.maxTransferBytes {
+            // Permanently oversized for this snapshot. Suppress repeated
+            // giant reads on the same polling count; explicit paste still works.
+            blockedCount = read.count
+            completion(.storageFailed)
+            return
+        }
+        guard pending.count < 16 && pendingBytes + payloadBytes <= HistoryStore.maxTransferBytes else {
             // Do not declare a busy or oversized capture saved, nor mark the
             // current count handled. A later poll may retry a still-live copy.
             completion(.storageFailed); return
