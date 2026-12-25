@@ -52,8 +52,9 @@ if ! printf '%s  %s\n' "$sha" "$model" | shasum -a 256 -c -; then
   mv "$tmp/model" "$model"
 fi
 python3 - "$model" VoiceWASMAssets/clip-model.js <<'PY'
-import sys,base64
+import sys,base64,os
 with open(sys.argv[1],'rb') as model,open(sys.argv[2],'w') as out:
+    out.write('globalThis.clipModelByteCount = '+str(os.path.getsize(sys.argv[1]))+';\n')
     out.write('globalThis.clipModelChunks = [\n')
     while True:
         chunk=model.read(192*1024)
