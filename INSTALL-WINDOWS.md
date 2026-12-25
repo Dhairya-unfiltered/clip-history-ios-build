@@ -4,12 +4,9 @@ There are two separate jobs: build the iOS binary on a free macOS runner, then s
 
 ## 1. Build the IPA with GitHub Actions
 
-1. Create a free GitHub account if you do not already have one.
-2. Create a new repository. A **public** repository keeps standard GitHub-hosted runner usage free; this project contains no secrets or personal data.
-3. Extract the supplied project ZIP on Windows.
-4. On the empty repository page, choose **uploading an existing file**. Drag everything inside the extracted `ClipboardHistory` folder into the upload page, including the `.github` folder, then commit the upload.
-5. Open the repository's **Actions** tab. Select **Build iOS IPA**, choose **Run workflow**, and wait for the green check.
-6. Open that completed run. Under **Artifacts**, download **ClipboardHistory-IPA** and extract it. The result is `ClipboardHistory-unsigned.ipa`.
+1. Open your existing GitHub repository (no change to its visibility is needed).
+2. Open its **Actions** tab. Select **Build iOS IPA**, choose **Run workflow** for the branch you want, and wait for the green check. Private repositories use your account's available hosted-runner minutes.
+3. Open that completed run. Under **Artifacts**, download **ClipboardHistory-IPA** and extract it. The result is `ClipboardHistory-unsigned.ipa`.
 
 The workflow builds source only. It contains no Apple credentials and produces an unsigned package specifically so the next step can sign it for your iPhone.
 
@@ -34,13 +31,15 @@ Do not delete the app when refreshing it. Install/refresh with the same Apple Ac
 5. Open any ordinary text field, press and hold the globe key, and select **Clip History**.
 6. Approve the iOS paste prompt if it appears. The current copied text becomes the first row. Tap the row to insert it.
 
-The top toolbar has typing and clock/history controls; the native Paste control inserts the current clipboard at the cursor. Emoji is next to 123 in the bottom row. Tap the search bar to type an emoji query without inserting it into the host text field. Add your own aliases in the app's smiley toolbar button. With free signing, Send to keyboard transfers shortcuts alongside saved clips. System keyboard click sound follows iPhone Settings → Sounds & Haptics → Keyboard Feedback. Copy uses the selected host text. Long-press backspace to repeat; long-press space and drag to move the cursor. In History, select multiple clips and tap the trash icon to delete them.
+The keyboard toolbar includes Copy, Paste, microphone and clock/history controls. **Paste** is ClipHistory's own text button: it reads the current system clipboard and inserts text at the cursor. It is not a permission-bypassing Apple paste control; iOS may ask for paste permission. **Copy** copies selected host text. The suggestions above the letters are tap-to-complete, not autocorrect. Emoji is next to 123 in the bottom row; search and custom aliases are available. System keyboard clicks follow iPhone Settings → Sounds & Haptics → Keyboard Feedback. Long-press backspace to repeat; long-press space and drag to move the cursor. In History, select multiple clips and tap Delete, or swipe a row to remove it.
+
+For voice, grant microphone permission once from ClipHistory's main screen. Tap the keyboard microphone to dictate directly; tap Stop when finished. The Auto-language model is bundled locally for English, Hinglish and Gujlish, so it needs no model download or network. Keyboard recording support and speed depend on iOS; if the mic or model fails, ClipHistory shows a specific error rather than claiming success. The app's Offline voice screen is also available for recording, review and sending text; tap Paste in the keyboard to insert a sent transcript.
 
 ## Floating capture and shared history
 
-Open Clip History and tap the PiP icon in Floating capture. Copy text or links in other apps. The display shows the count, not private clipboard content. iOS can limit background clipboard access or suspend the process; PiP does not guarantee recording every copy, especially very fast copies. Stop the floating window when finished.
+Open Clip History and tap the PiP icon in Floating capture. Copy text or links in other apps. The display shows the count, not private clipboard content. iOS can limit background clipboard access or suspend the process; PiP does not guarantee recording every copy, especially very fast copies. Stop the floating window when finished. A floating batch holds at most 100 clips, 256 KB per clip, 2 MB of text and 8 MB of encoded data. If a new clip would exceed the limit or cannot be saved safely, capture pauses without truncating it or discarding previously saved clips. Send or remove existing clips, then resume and copy again. An unreadable older batch is preserved until you explicitly clear it.
 
-The unsigned IPA keeps the existing free-signing workflow: app and keyboard have separate sandboxes. The app's Send to keyboard action transfers the current floating-session clips and emoji shortcuts using the local system clipboard; open the Clip History keyboard to import. In the keyboard's clock/history panel, swipe a row left to delete a saved clip. The main app captures only during a floating PiP session; it does not display or continuously mirror keyboard history. This replaces the clipboard and expires in ten minutes. To obtain automatic shared history, both targets must be signed with compatible App Groups entitlements (see project-shared.yml). Free personal-team signing may not support this capability. No private APIs or bypasses are used.
+The unsigned IPA keeps the existing free-signing workflow: app and keyboard have separate sandboxes. The app's Send to keyboard action transfers the current floating-session clips and emoji shortcuts using the local system clipboard; open the Clip History keyboard to import. In the keyboard's clock/history panel, swipe a row left to delete a saved clip. The main app captures only during a floating PiP session; it does not display or continuously mirror keyboard history. This replaces the clipboard and expires in ten minutes. A prepared free-signing transfer does not prove the keyboard imported it: the saved floating batch remains until you explicitly clear it or remove its clips. Verify the import before clearing. A confirmed shared-container transfer may start a fresh batch next time. To obtain automatic shared history, both targets must be signed with compatible App Groups entitlements (see project-shared.yml). Free personal-team signing may not support this capability. No private APIs or bypasses are used.
 
 ## Free-signing limits
 
