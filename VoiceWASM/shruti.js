@@ -1,7 +1,7 @@
 (() => {
  'use strict';
  let modelsPromise=null, busy=false, used=false;
- const send=(id,type,text)=>{try{window.webkit.messageHandlers.clipWasm.postMessage({id,type,text});}catch(_){}};
+ const send=(id,type,text,reason=null)=>{try{window.webkit.messageHandlers.clipWasm.postMessage({id,type,text,reason});}catch(_){}};
  const label=x=>{const s=document.getElementById("status");if(s)s.textContent=x;};
  function copyChunks(bundle,bytes,offset=0) {
    if(!bundle||!Number.isInteger(bundle.size)||!Array.isArray(bundle.chunks))throw Error("Offline model asset missing.");
@@ -100,6 +100,25 @@
    parts.push({pcm:pcm.slice(cursor),activeDuration:(pcm.length-cursor)/16000});
    return parts;
  }
+ // Assess actual voiced blocks in each final input, not elapsed wall time including pauses
+ // and padding. Model timestamps are seconds relative to that input. Ignore short gaps
+ // and allow modest alignment error at the first/last word; bad metadata always needs review.
+ function speechCoverage(pcm,words) {
+   let peak=0;for(const x of pcm)peak=Math.max(peak,Math.abs(x));
+   const threshold=Math.max(0.0015,peak*0.025);
+   const start=words.length?Math.min(...words.map(w=>w.start))-0.15:Infinity;
+   const end=words.length?Math.max(...words.map(w=>w.end))+0.15:-Infinity;
+   let voiced=0,covered=0;
+   for(let i=0;i<pcm.length;i+=160){
+     let e=0,n=Math.min(160,pcm.length-i);
+     for(let j=0;j<n;j++)e+=pcm[i+j]*pcm[i+j];
+     if(Math.sqrt(e/n)>=threshold){
+       voiced+=n;
+       if((i+n/2)/16000>=start&&(i+n/2)/16000<=end)covered+=n;
+     }
+   }
+   return voiced?covered/voiced:0;
+ }
  function runModel(model,pcm) {
    const {M,lang}=model, cap=Math.max(65536,Math.ceil(pcm.length/16000)*4096+16384);
    const p=M._malloc(pcm.byteLength), out=M._malloc(cap);
@@ -116,19 +135,19 @@
      const end=M.HEAPU8.subarray(out,out+cap).indexOf(0);
      if(end<=0)throw Error("Offline voice response incomplete.");
      const r=JSON.parse(M.UTF8ToString(out,end));
-     if(typeof r.text!=="string"||!Array.isArray(r.words)||!r.words.length)return null;
-     const words=r.words.filter(w=>typeof w.word==="string"&&Number.isFinite(w.probability)&&Number.isFinite(w.end)&&Number.isFinite(w.start));
-     if(words.length!==r.words.length)return null;
-     const score=words.reduce((s,w)=>s+Math.log(Math.min(1,Math.max(0.001,w.probability))),0)/words.length;
-     const coverage=words[words.length-1].end-words[0].start;
-     const text=r.text.trim();
+     const text=typeof r.text==="string"?r.text.trim():"";
      if(!text)return null;
-     return {lang,language:r.language,text,score,coverage,words};
+     const rawWords=Array.isArray(r.words)?r.words:[];
+     const words=rawWords.filter(w=>w&&typeof w.word==="string"&&Number.isFinite(w.probability)&&Number.isFinite(w.end)&&Number.isFinite(w.start)&&w.start>=0&&w.end>=w.start&&w.end<=pcm.length/16000+0.2);
+     const reliableMetadata=words.length>0&&words.length===rawWords.length;
+     const score=reliableMetadata?words.reduce((s,w)=>s+Math.log(Math.min(1,Math.max(0.001,w.probability))),0)/words.length:-Infinity;
+     const coverage=speechCoverage(pcm,words);
+     return {lang,language:r.language,text,score,coverage,words,reliableMetadata};
    }finally{if(p)M._free(p);if(out)M._free(out);}
  }
- function choose(results,activeDuration) {
+ function choose(results,activeDuration,modelFailure) {
    const valid=results.filter(Boolean).sort((a,b)=>b.score-a.score);
-   if(!valid.length)throw Error("No clear speech detected. Try again.");
+   if(!valid.length)return null;
    const a=valid[0],b=valid[1];
    // Real Gujarati and Hindi clips were routed by mean log word probability.
    // Near-equal conflicting outputs are not trustworthy; no language picker.
@@ -142,18 +161,20 @@
    const equivalent=b&&a.language==="en"&&b.language==="en"&&
      a.words.length>=8&&b.words.length>=8&&
      a.score>Math.log(0.8)&&b.score>Math.log(0.8)&&
-     a.coverage>=activeDuration*0.65&&b.coverage>=activeDuration*0.65&&
+     a.coverage>=0.65&&b.coverage>=0.65&&
      filler(a.text)===filler(b.text);
    // Short ambiguous conflicting scripts are particularly unreliable: our
    // 1.5 s Indian-English test misrouted to Gujarati with a .089 score gap.
    const margin=activeDuration<1.8&&b&&a.language!==b.language?0.12:0.08;
-   if(b&&!same&&!equivalent&&a.score-b.score<margin)
-     throw Error("Could not confidently recognize the language. Try speaking again.");
-   // Avoid silently inserting a partial or distinctly uncertain transcript.
-   if(a.score<Math.log(0.55)||a.coverage<Math.max(0.06,activeDuration*0.65))
-     throw Error("Speech was unclear or incomplete. Try speaking again.");
-   // Both bilingual engines may split a familiar English compound into two tokens.
-   return a.text.replace(/\bto morrow\b/gi,"tomorrow");
+   let reason=null;
+   if(modelFailure||!b||!a.reliableMetadata||!b.reliableMetadata)
+     reason="Only a partial confidence check was possible. Review before inserting.";
+   else if(!same&&!equivalent&&a.score-b.score<margin)
+     reason="Language was uncertain. Review before inserting.";
+   else if(a.score<Math.log(0.55)||a.coverage<0.65)
+     reason="Some words may be inaccurate or missing. Review before inserting.";
+   // Uncertain speech is useful to the user, but never silently insert it.
+   return {text:a.text.replace(/\bto morrow\b/gi,"tomorrow"),reason};
  }
  const prepare=async id=>{
    try{await prepareModels();label("Offline voice ready");send(id,"ready","");return true;}
@@ -168,11 +189,23 @@
      let models;
      try{models=await prepareModels();}
      catch(error){throw Error("Offline voice models could not load.");}
-     const text=segments(pcm,activeDuration).map(part=>{
-       const rs=models.map(model=>runModel(model,part.pcm));
-       return choose(rs,part.activeDuration);
-     }).join(" ");
-     label("Voice ready");send(id,"result",text);
+     const transcripts=[];
+     let hadEngineError=false,missingPart=false,reason=null;
+     for(const part of segments(pcm,activeDuration)){
+       let modelFailure=false;
+       const rs=models.map(model=>{
+         try{return runModel(model,part.pcm);}
+         catch(_){modelFailure=true;hadEngineError=true;return null;}
+       });
+       const chosen=choose(rs,part.activeDuration,modelFailure);
+       if(!chosen){missingPart=true;continue;}
+       transcripts.push(chosen.text);
+       if(chosen.reason)reason=chosen.reason;
+     }
+     const text=transcripts.join(" ");
+     if(!text)throw Error(hadEngineError?"Offline voice failed.":"No speech could be transcribed. Try again.");
+     if(missingPart)reason="Some of the recording could not be transcribed. Review before inserting.";
+     label("Voice ready");send(id,reason?"review":"result",text,reason);
    }catch(error){label("Voice unavailable");send(id,"error",String(error.message||"Offline voice failed."));}
    finally{busy=false;}
  };
