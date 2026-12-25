@@ -23,5 +23,6 @@ with wave.open(sys.argv[1], "wb") as wav:
     wav.writeframes(b"\x00\x00" * 16000)
 PY
 "$tmp/voice-test" VoiceAssets/ggml-small-q5_1.bin "$tmp/speech.wav" "$tmp/silence.wav"
+/usr/bin/time -l "$tmp/voice-test" VoiceAssets/ggml-tiny-q5_1.bin "$tmp/speech.wav" "$tmp/silence.wav"
 swiftc Shared/VoiceTransfer.swift Tests/VoiceTransferTests.swift -o "$tmp/voice-transfer"
 "$tmp/voice-transfer"
