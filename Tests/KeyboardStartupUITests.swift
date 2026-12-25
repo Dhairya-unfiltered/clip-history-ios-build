@@ -5,7 +5,7 @@ import UIKit
 /// Runs the installed system keyboard in its real extension process, not an in-app preview.
 /// Settings flow inspired by MIT Ortholinear/IntegrationTests/SystemExtensionTests.swift.
 @MainActor final class KeyboardStartupUITests: XCTestCase {
-    private let name = NSPredicate(format: "label CONTAINS[c] 'Clip History' OR label CONTAINS[c] 'ClipHistory'")
+    private let keyboardNamePredicate = NSPredicate(format: "label CONTAINS[c] 'Clip History' OR label CONTAINS[c] 'ClipHistory'")
     private func screenshot(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
@@ -68,12 +68,12 @@ import UIKit
             XCTAssertTrue(keyboards.waitForExistence(timeout: 6), settings.debugDescription)
             keyboards.tap()
         }
-        let installed = settings.cells.containing(name).firstMatch
+        let installed = settings.cells.containing(keyboardNamePredicate).firstMatch
         if !installed.exists {
             let add = addKey.exists ? addKey : settings.staticTexts.matching(NSPredicate(format:"label CONTAINS[c] 'Add New Keyboard'")).firstMatch
             XCTAssertTrue(add.waitForExistence(timeout: 6), settings.debugDescription)
             add.tap()
-            let option = settings.staticTexts.matching(name).firstMatch
+            let option = settings.staticTexts.matching(keyboardNamePredicate).firstMatch
             for _ in 0..<8 where !option.isHittable { settings.swipeUp() }
             XCTAssertTrue(option.waitForExistence(timeout: 8), settings.debugDescription)
             option.tap()
@@ -102,7 +102,7 @@ import UIKit
         let globe = app.buttons.matching(NSPredicate(format:"label CONTAINS[c] 'Next keyboard' OR label CONTAINS[c] 'Switch keyboard'")).firstMatch
         if globe.waitForExistence(timeout:3) { globe.press(forDuration:1) }
         else { point(app,0.075,0.955).press(forDuration:1) }
-        let option = app.staticTexts.matching(name).firstMatch
+        let option = app.staticTexts.matching(keyboardNamePredicate).firstMatch
         if option.waitForExistence(timeout:4) { option.tap() }
         else {
             screenshot("Globe chooser")
