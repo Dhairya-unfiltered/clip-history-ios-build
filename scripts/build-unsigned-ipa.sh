@@ -11,6 +11,8 @@ IPA_PATH="$BUILD_DIR/ClipboardHistory-unsigned.ipa"
 cd "$ROOT_DIR"
 
 bash scripts/test-clipboard-core.sh
+bash scripts/prepare-voice-assets.sh
+bash scripts/test-voice-engine.sh
 
 rm -rf "$BUILD_DIR"
 swift scripts/generate-app-icon.swift ClipboardHistoryApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png
@@ -32,6 +34,13 @@ test -d "$APP_PATH"
 test -d "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex"
 test -s "$APP_PATH/EmojiCatalog.json"
 test -s "$APP_PATH/Assets.car"
+test -s "$APP_PATH/ggml-small-q5_1.bin"
+test -s "$APP_PATH/VOICE-LICENSES.txt"
+test -s "$APP_PATH/Frameworks/whisper.framework/whisper"
+test ! -e "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/ggml-small-q5_1.bin"
+test -s "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/ggml-tiny-q5_1.bin"
+otool -L "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/ClipboardHistoryKeyboard" | grep -F 'whisper.framework'
+otool -L "$APP_PATH/ClipboardHistory" | grep -F 'whisper.framework'
 test -s "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/EmojiCatalog.json"
 
 rm -rf "$IPA_STAGE"

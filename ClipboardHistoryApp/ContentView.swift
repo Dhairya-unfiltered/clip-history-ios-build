@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 
 struct ContentView: View {
     @StateObject private var monitor = CaptureMonitor()
@@ -7,41 +8,52 @@ struct ContentView: View {
     @State private var preferences = false
     @State private var showEmojiShortcuts = false
     @State private var confirmSend = false
+    @State private var showVoice = false
+    @State private var showDictionary = false
+    @State private var micPermission = AVCaptureDevice.authorizationStatus(for: .audio)
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    captureCard
-                    if monitor.isActive || (!monitor.items.isEmpty && !monitor.transferPrepared) {
-                        batch
-                    } else if monitor.transferPrepared {
-                        transferred
-                    }
-                    Button {
-                        showEmojiShortcuts = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "face.smiling")
-                                .font(.system(size: 24, weight: .medium))
-                                .frame(width: 32)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Emoji shortcuts").font(.headline)
-                                Text("Personalize emoji search").font(.subheadline).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .foregroundStyle(.primary)
-                        .padding(16)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
+            List {
+                Section {
+                    Button { showVoice = true } label: {
+                        toolRow("Offline voice", detail: monitor.isActive || monitor.isStarting ? "Stop floating capture first" : "Dictate without internet", icon: "mic")
                     }
                     .buttonStyle(.plain)
+                    .disabled(monitor.isActive || monitor.isStarting)
+                    if micPermission != .authorized {
+                        Button {
+                            if micPermission == .notDetermined {
+                                AVCaptureDevice.requestAccess(for: .audio) { _ in
+                                    DispatchQueue.main.async { micPermission = AVCaptureDevice.authorizationStatus(for: .audio) }
+                                }
+                            } else if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            toolRow("Enable keyboard microphone", detail: "Allow access once", icon: "mic.circle")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button { showDictionary = true } label: {
+                        toolRow("Personal dictionary", detail: "Add your own autocomplete words", icon: "text.book.closed")
+                    }
+                    .buttonStyle(.plain)
+                    Button { showEmojiShortcuts = true } label: {
+                        toolRow("Emoji shortcuts", detail: "Customize emoji search", icon: "face.smiling")
+                    }
+                    .buttonStyle(.plain)
+                } header: { Text("Keyboard tools") }
+                Section {
+                    captureCard
+                } header: { Text("Floating clipboard") }
+                if monitor.isActive || (!monitor.items.isEmpty && !monitor.transferPrepared) {
+                    Section { batch } header: { Text("Current session") }
+                } else if monitor.transferPrepared {
+                    Section { transferred }
                 }
-                .padding(20)
             }
-            .background(Color(uiColor: .systemGroupedBackground))
+            .listStyle(.insetGrouped)
             .navigationTitle("ClipHistory")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -53,45 +65,73 @@ struct ContentView: View {
                 EmojiShortcutView(sharedHistory: monitor.sharedHistory, transfer: monitor.exportToKeyboard)
             }
             .sheet(isPresented: $preferences) { settings }
+            .sheet(isPresented: $showVoice) { VoiceDictationView() }
+             .sheet(isPresented: $showDictionary) {
+                NavigationStack {
+                    WordDictionaryView()
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showDictionary = false } } }
+                }
+            }
             .alert("Send captured clips?", isPresented: $confirmSend) {
                 Button("Send") { monitor.exportToKeyboard() }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Open the ClipHistory keyboard before copying anything else to import the prepared local transfer.")
             }
-            .onAppear { monitor.setForeground(scenePhase == .active) }
-            .onChange(of: scenePhase) { phase in monitor.setForeground(phase == .active) }
+            .onAppear {
+                monitor.setForeground(scenePhase == .active)
+                micPermission = AVCaptureDevice.authorizationStatus(for: .audio)
+            }
+            .onChange(of: scenePhase) { phase in
+                monitor.setForeground(phase == .active)
+                if phase == .active { micPermission = AVCaptureDevice.authorizationStatus(for: .audio) }
+            }
         }
     }
 
-    private var captureCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label("Floating capture", systemImage: "pip")
-                    .font(.title2.weight(.semibold))
-                Spacer()
-                Text(monitor.isStarting ? "Starting" : monitor.isActive ? "On" : "Off")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .foregroundStyle(monitor.isActive ? Color.green : Color.secondary)
-                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+    private func toolRow(_ title: String, detail: String, icon: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.body.weight(.medium))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
             }
-            PiPPreview(monitor: monitor)
-                .aspectRatio(16 / 9, contentMode: .fit)
-                .frame(maxWidth: .infinity)
-                .background(Color(red: 0.10, green: 0.12, blue: 0.16), in: RoundedRectangle(cornerRadius: 13))
-                .clipShape(RoundedRectangle(cornerRadius: 13))
-                .accessibilityHidden(true)
-            Text("Start the floating window, then copy text or links in other apps. Return here to send that batch to your keyboard.")
-                .font(.subheadline).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        .foregroundStyle(.primary)
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+    }
+
+    private var captureCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                PiPPreview(monitor: monitor)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .frame(width: 112)
+                    .background(Color.black, in: RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(monitor.isStarting ? "Starting…" : monitor.isActive ? "Capture active" : "Capture off")
+                        .font(.headline)
+                    Text("Collect copied items while the floating window is on.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
             Button {
                 monitor.togglePiP()
             } label: {
                 Label(monitor.isStarting ? "Starting…" : monitor.isActive ? "Stop capture" : "Start floating capture",
                       systemImage: monitor.isActive ? "pip.exit" : "pip.enter")
-                    .font(.headline)
+                    .font(.body.weight(.semibold))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
             .disabled(monitor.isStarting)
@@ -99,8 +139,7 @@ struct ContentView: View {
                 Text(message).font(.footnote).foregroundStyle(.secondary)
             }
         }
-        .padding(17)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+        .padding(.vertical, 8)
     }
 
     private var batch: some View {
@@ -143,8 +182,7 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
             }
         }
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
+        .padding(.vertical, 4)
     }
 
     private var transferred: some View {
@@ -159,9 +197,8 @@ struct ContentView: View {
                     .font(.subheadline.weight(.medium))
             }
         }
-        .padding(16)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
     }
 
     private var settings: some View {
@@ -172,6 +209,10 @@ struct ContentView: View {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
                     Text("Add ClipHistory under General → Keyboard → Keyboards and enable Allow Full Access to capture copied text and paste using the keyboard.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Predictive text") {
+                    Text("Tap a suggestion to complete a word. Words are never replaced automatically. Personal dictionary changes are imported explicitly by the keyboard.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Privacy") {

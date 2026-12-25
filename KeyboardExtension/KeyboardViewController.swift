@@ -6,14 +6,43 @@ private final class ClickInputView: UIInputView, UIInputViewAudioFeedback {
 }
 
 final class KeyboardViewController: UIInputViewController {
-    private enum Panel { case keys, history, emoji }
+    private enum Panel { case keys, history, emoji, voice }
     private let store = HistoryStore.shared
     private let toolbar = UIStackView()
     private let bodyStack = UIStackView()
     private let table = UITableView(frame: .zero, style: .plain)
     private let empty = UILabel()
     private let clipboardButton = UIButton(type: .system)
-    private let lettersButton = UIButton(type: .system)
+    private let voiceButton = UIButton(type: .system)
+    private var voiceSession: KeyboardVoiceSession?
+    private var voiceState: KeyboardVoiceSession.State = .idle
+    private var voiceLanguage = VoiceLanguage(rawValue: UserDefaults.standard.string(forKey: "cliphistory-voice-language") ?? "") ?? .english
+    private var voiceToken = UUID()
+    private weak var voiceCaptureView: UIView?
+    private weak var voiceStatus: UILabel?
+    private weak var voiceControl: UIButton?
+    private weak var voiceLanguagePicker: UISegmentedControl?
+    private var pendingVoice: String?
+    private struct VoiceDestination: Equatable {
+        let document: UUID
+        let before: String?
+        let after: String?
+        let selection: String?
+    }
+    private var voiceDestination: VoiceDestination?
+    private let suggestionBar = UIStackView()
+    private let dictionaryImportButton = UIButton(type: .custom)
+    private var dictionaryPending = false
+    private var lastDictionaryWords = WordDictionaryStore.load()
+    private lazy var suggestionEngine = WordSuggestionEngine(additionalWords: lastDictionaryWords)
+    private var suggestionButtons: [UIButton] = []
+    private struct SuggestionBinding {
+        let word: WordSuggestion
+        let document: UUID
+    }
+    private var suggestionBindings: [SuggestionBinding] = []
+    private var pressedSuggestion: (index: Int, binding: SuggestionBinding)?
+    private var keyboardHeight: NSLayoutConstraint?
     private let editButton = UIButton(type: .system)
     private let pasteButton = UIButton(type: .system)
     private var panel: Panel = .keys
@@ -60,9 +89,10 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .secondarySystemBackground
-        let height = view.heightAnchor.constraint(equalToConstant: 292)
+        let height = view.heightAnchor.constraint(equalToConstant: traitCollection.verticalSizeClass == .compact ? 214 : 282)
         height.priority = UILayoutPriority(999)
         height.isActive = true
+        keyboardHeight = height
 
         toolbar.axis = .horizontal
         toolbar.alignment = .center
@@ -70,7 +100,40 @@ final class KeyboardViewController: UIInputViewController {
         bodyStack.axis = .vertical
         bodyStack.spacing = 5
         bodyStack.distribution = .fill
-        let root = UIStackView(arrangedSubviews: [toolbar, bodyStack])
+        suggestionBar.axis = .horizontal
+        suggestionBar.alignment = .fill
+        suggestionBar.distribution = .fillEqually
+        suggestionBar.spacing = 4
+        let suggestionHeight = suggestionBar.heightAnchor.constraint(equalToConstant: 30)
+        suggestionHeight.priority = UILayoutPriority(999)
+        suggestionHeight.isActive = true
+        for index in 0..<3 {
+            let button = UIButton(type: .custom)
+            button.setTitleColor(.label, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+            button.titleLabel?.adjustsFontSizeToFitWidth = true
+            button.titleLabel?.minimumScaleFactor = 0.65
+            button.backgroundColor = .tertiarySystemFill
+            button.layer.cornerRadius = 7
+            button.accessibilityHint = "Complete this word"
+            button.addAction(UIAction { [weak self] _ in
+                guard let self = self, self.suggestionBindings.indices.contains(index) else { return }
+                self.pressedSuggestion = (index, self.suggestionBindings[index])
+            }, for: .touchDown)
+            button.addAction(UIAction { [weak self] _ in self?.acceptSuggestion(index) }, for: .touchUpInside)
+            button.addAction(UIAction { [weak self] _ in self?.pressedSuggestion = nil }, for: [.touchCancel, .touchUpOutside])
+            suggestionButtons.append(button)
+            suggestionBar.addArrangedSubview(button)
+        }
+        dictionaryImportButton.setTitle("Import personal dictionary", for: .normal)
+        dictionaryImportButton.setTitleColor(.systemBlue, for: .normal)
+        dictionaryImportButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        dictionaryImportButton.backgroundColor = .tertiarySystemFill
+        dictionaryImportButton.layer.cornerRadius = 7
+        dictionaryImportButton.isHidden = true
+        dictionaryImportButton.addAction(UIAction { [weak self] _ in self?.importPersonalDictionary() }, for: .touchUpInside)
+        suggestionBar.addArrangedSubview(dictionaryImportButton)
+        let root = UIStackView(arrangedSubviews: [toolbar, suggestionBar, bodyStack])
         root.axis = .vertical
         root.spacing = 5
         root.translatesAutoresizingMaskIntoConstraints = false
@@ -83,13 +146,12 @@ final class KeyboardViewController: UIInputViewController {
             toolbar.heightAnchor.constraint(equalToConstant: 36)
         ])
 
-        configureTool(lettersButton, icon: "keyboard", title: "Letters") { [weak self] in self?.show(.keys) }
-        configureTool(clipboardButton, icon: "clock.arrow.circlepath", title: "History") { [weak self] in self?.show(.history) }
+        configureTool(voiceButton, icon: "mic", title: "Voice typing") { [weak self] in self?.voiceTapped() }
+        configureTool(clipboardButton, icon: "clock", title: "History") { [weak self] in
+            guard let self = self else { return }
+            self.show(self.panel == .history ? .keys : .history)
+        }
         configureTool(editButton, icon: "checkmark.circle", title: "Select clips") { [weak self] in self?.toggleSelection() }
-        toolbar.addArrangedSubview(lettersButton)
-        toolbar.addArrangedSubview(clipboardButton)
-        toolbar.addArrangedSubview(UIView())
-        toolbar.addArrangedSubview(editButton)
         let copy = UIButton(type: .system)
         copy.setTitle("Copy", for: .normal)
         copy.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
@@ -116,6 +178,13 @@ final class KeyboardViewController: UIInputViewController {
         pasteButton.heightAnchor.constraint(equalToConstant: 32).isActive = true
         pasteButton.addAction(UIAction { [weak self] _ in self?.pasteText() }, for: .touchUpInside)
         toolbar.addArrangedSubview(pasteButton)
+        let flex = UIView()
+        flex.setContentHuggingPriority(UILayoutPriority(1), for: .horizontal)
+        flex.setContentCompressionResistancePriority(UILayoutPriority(1), for: .horizontal)
+        toolbar.addArrangedSubview(flex)
+        toolbar.addArrangedSubview(editButton)
+        toolbar.addArrangedSubview(voiceButton)
+        toolbar.addArrangedSubview(clipboardButton)
 
         table.dataSource = self
         table.delegate = self
@@ -139,15 +208,23 @@ final class KeyboardViewController: UIInputViewController {
         captureIfChanged()
         applyAutoCapitalization()
         if panel == .keys { refreshLetterKeys() }
+        let words = WordDictionaryStore.load()
+        if words != lastDictionaryWords {
+            lastDictionaryWords = words
+            suggestionEngine = WordSuggestionEngine(additionalWords: words)
+        }
+        dictionaryPending = hasFullAccess && WordDictionaryTransfer.hasPending
         timer?.invalidate()
         let t = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in
             self?.captureIfChanged()
             if self?.panel == .history { self?.refreshHistory() }
             self?.updateActions()
+            self?.checkDictionaryTransfer()
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
         updateActions()
+        refreshSuggestions()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -156,19 +233,31 @@ final class KeyboardViewController: UIInputViewController {
         stopDeleting()
         hidePreview()
         pendingRowTap = nil
+        pressedSuggestion = nil
+        stopVoice()
+        if panel == .voice { show(.keys) }
         noticeWork?.cancel()
         notice?.removeFromSuperview()
         notice = nil
     }
 
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        keyboardHeight?.constant = traitCollection.verticalSizeClass == .compact ? 214 : 282
+    }
+
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
+        voiceContextChanged()
         updateActions()
+        refreshSuggestions()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        voiceContextChanged()
         updateActions()
+        refreshSuggestions()
     }
 
     private func configureTool(_ button: UIButton, icon: String, title: String, action: @escaping () -> Void) {
@@ -186,13 +275,248 @@ final class KeyboardViewController: UIInputViewController {
     private func updateActions() {
         copyButton?.isEnabled = ClipboardEngine.copyEnabled(access: hasFullAccess, selection: hasFullAccess ? textDocumentProxy.selectedText : nil)
         pasteButton.isEnabled = ClipboardEngine.pasteEnabled(access: hasFullAccess, hasText: hasFullAccess && clipboard.canPasteText)
-        lettersButton.backgroundColor = panel == .keys ? .tertiarySystemFill : .clear
         clipboardButton.backgroundColor = panel == .history ? .tertiarySystemFill : .clear
         editButton.isHidden = panel != .history
         let icon = selecting ? (selected.isEmpty ? "xmark.circle" : "trash") : "checkmark.circle"
         editButton.setImage(UIImage(systemName: icon), for: .normal)
         editButton.accessibilityLabel = selecting ? (selected.isEmpty ? "Cancel selection" : "Delete selected clips") : "Select clips"
         editButton.tintColor = selecting && !selected.isEmpty ? .systemRed : .label
+    }
+
+    private var allowsSuggestions: Bool {
+        guard panel == .keys, !symbols,
+              textDocumentProxy.autocorrectionType != .no,
+              textDocumentProxy.isSecureTextEntry != true else { return false }
+        switch textDocumentProxy.keyboardType ?? .default {
+        case .default, .asciiCapable, .twitter, .webSearch: return true
+        default: return false
+        }
+    }
+
+    private func checkDictionaryTransfer() {
+        let pending = hasFullAccess && WordDictionaryTransfer.hasPending
+        if pending != dictionaryPending { dictionaryPending = pending; refreshSuggestions() }
+    }
+
+    private func importPersonalDictionary() {
+        guard hasFullAccess else { showFailure("Enable Full Access before importing."); return }
+        switch WordDictionaryTransfer.importPending() {
+        case .imported(let words):
+            lastDictionaryWords = words
+            suggestionEngine = WordSuggestionEngine(additionalWords: words)
+            showFailure("Dictionary imported: \(words.count) personal entries.")
+        case .noPending, .invalidOrExpired, .alreadyImported:
+            showFailure("No new dictionary. Send it again from ClipHistory.")
+        case .storageFailed:
+            showFailure("Could not save the dictionary. Existing words are protected.")
+        }
+        dictionaryPending = hasFullAccess && WordDictionaryTransfer.hasPending
+        refreshSuggestions()
+    }
+
+    private func refreshSuggestions() {
+        // Maintain the same keyboard height; don't move keys when words appear.
+        suggestionBar.isHidden = panel != .keys
+        dictionaryImportButton.isHidden = !dictionaryPending || suggestionBar.isHidden
+        for button in suggestionButtons { button.isHidden = dictionaryPending }
+        guard !suggestionBar.isHidden, !dictionaryPending, allowsSuggestions else {
+            suggestionBindings = []
+            for button in suggestionButtons { button.setTitle(nil, for: .normal); button.isEnabled = false; button.isAccessibilityElement = false; button.backgroundColor = .clear }
+            return
+        }
+        let proxy = textDocumentProxy
+        let before = proxy.documentContextBeforeInput
+        suggestionBindings = (before?.isEmpty == false ? suggestionEngine.suggestions(
+            before: before, after: proxy.documentContextAfterInput,
+            selection: proxy.selectedText) : []).map { SuggestionBinding(word: $0, document: proxy.documentIdentifier) }
+        UIView.performWithoutAnimation {
+            for (index, button) in suggestionButtons.enumerated() {
+                let title = suggestionBindings.indices.contains(index) ? suggestionBindings[index].word.title : nil
+                if button.title(for: .normal) != title { button.setTitle(title, for: .normal) }
+                button.isEnabled = title != nil
+                button.isAccessibilityElement = title != nil
+                button.backgroundColor = title == nil ? .clear : .tertiarySystemFill
+            }
+        }
+    }
+
+    private func acceptSuggestion(_ index: Int) {
+        let captured = pressedSuggestion
+        pressedSuggestion = nil
+        let binding: SuggestionBinding?
+        if let captured = captured {
+            binding = captured.index == index ? captured.binding : nil
+        } else {
+            binding = suggestionBindings.indices.contains(index) ? suggestionBindings[index] : nil
+        }
+        let proxy = textDocumentProxy
+        guard allowsSuggestions, let binding = binding,
+              binding.document == proxy.documentIdentifier,
+              let suffix = binding.word.insertion(before: proxy.documentContextBeforeInput,
+                                                  after: proxy.documentContextAfterInput,
+                                                  selection: proxy.selectedText) else { refreshSuggestions(); return }
+        // Insert just the missing suffix, never delete or replace the typed prefix.
+        type(suffix)
+        UIDevice.current.playInputClick()
+        feedback.selectionChanged()
+    }
+
+    private var currentVoiceDestination: VoiceDestination {
+        let proxy = textDocumentProxy
+        return VoiceDestination(document: proxy.documentIdentifier, before: proxy.documentContextBeforeInput,
+                                after: proxy.documentContextAfterInput, selection: proxy.selectedText)
+    }
+
+    private func voiceContextChanged() {
+        guard panel == .voice, voiceSession?.busy == true,
+              let destination = voiceDestination, currentVoiceDestination != destination else { return }
+        stopVoice()
+        updateVoiceState(.failed("Cursor changed. Tap Record to start again."))
+    }
+
+    private func voiceTapped() {
+        guard hasFullAccess else { showFailure("Enable Allow Full Access to use voice typing."); return }
+        guard textDocumentProxy.isSecureTextEntry != true else { showFailure("Voice typing is unavailable here."); return }
+        if panel == .voice {
+            voiceControlTapped()
+            return
+        }
+        if let transcript = VoiceTransfer.take() {
+            type(transcript)
+            UIDevice.current.playInputClick()
+            feedback.selectionChanged()
+            return
+        }
+        show(.voice)
+        beginVoice()
+    }
+
+    private func buildVoice() {
+        let languages = VoiceLanguage.allCases
+        let picker = UISegmentedControl(items: languages.map(\.title))
+        picker.selectedSegmentIndex = languages.firstIndex(of: voiceLanguage) ?? 0
+        picker.addAction(UIAction { [weak self, weak picker] _ in
+            guard let self = self, let picker = picker,
+                  languages.indices.contains(picker.selectedSegmentIndex),
+                  self.voiceSession?.busy != true else { return }
+            self.voiceLanguage = languages[picker.selectedSegmentIndex]
+            UserDefaults.standard.set(self.voiceLanguage.rawValue, forKey: "cliphistory-voice-language")
+        }, for: .valueChanged)
+        voiceLanguagePicker = picker
+        bodyStack.addArrangedSubview(picker)
+        let capture = UIView()
+        capture.backgroundColor = .tertiarySystemFill
+        capture.layer.cornerRadius = 8
+        capture.clipsToBounds = true
+        let captureHeight = capture.heightAnchor.constraint(equalToConstant: 50)
+        captureHeight.priority = .defaultHigh
+        captureHeight.isActive = true
+        voiceCaptureView = capture
+        bodyStack.addArrangedSubview(capture)
+        let status = UILabel()
+        status.numberOfLines = 3
+        status.font = .systemFont(ofSize: 13, weight: .medium)
+        status.textAlignment = .center
+        status.textColor = .secondaryLabel
+        voiceStatus = status
+        bodyStack.addArrangedSubview(status)
+        let control = key("Record", special: true) { [weak self] in self?.voiceControlTapped() }
+        voiceControl = control
+        let abc = key("ABC", special: true) { [weak self] in self?.show(.keys) }
+        abc.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        bodyStack.addArrangedSubview(row([abc, control], height: 42, equal: false))
+        updateVoiceState(.idle)
+    }
+
+    private func voiceControlTapped() {
+        if let text = pendingVoice, !text.isEmpty {
+            pendingVoice = nil
+            show(.keys)
+            type(text)
+            return
+        }
+        switch voiceState {
+        case .recording: voiceSession?.stop()
+        case .starting, .processing: stopVoice(); updateVoiceState(.idle)
+        case .idle, .failed: beginVoice()
+        }
+    }
+
+    private func beginVoice() {
+        guard panel == .voice, let capture = voiceCaptureView, hasFullAccess,
+              voiceSession?.busy != true else { return }
+        pendingVoice = nil
+        voiceDestination = currentVoiceDestination
+        voiceToken = UUID()
+        let token = voiceToken
+        let session = voiceSession ?? KeyboardVoiceSession()
+        voiceSession = session
+        updateVoiceState(.starting)
+        // Make the reserved panel visible before requesting system microphone permission.
+        DispatchQueue.main.async { [weak self, weak capture] in
+            guard let self = self, let capture = capture,
+                  self.panel == .voice, self.voiceToken == token else { return }
+            self.view.layoutIfNeeded()
+            session.start(in: capture, language: self.voiceLanguage, onState: { [weak self] state in
+                guard let self = self, self.panel == .voice, self.voiceToken == token else { return }
+                self.updateVoiceState(state)
+            }, onResult: { [weak self] text in
+                guard let self = self, self.panel == .voice, self.voiceToken == token else { return }
+                let destination = self.voiceDestination
+                // Stop was an explicit request to dictate. Auto-insert only at the unchanged cursor.
+                if let destination = destination, destination.before != nil || destination.after != nil,
+                   self.currentVoiceDestination == destination {
+                    self.show(.keys)
+                    self.type(text)
+                    self.feedback.selectionChanged()
+                } else {
+                    self.pendingVoice = text
+                    self.updateVoiceState(.idle)
+                }
+            })
+        }
+    }
+
+    private func updateVoiceState(_ state: KeyboardVoiceSession.State) {
+        voiceState = state
+        let busy: Bool
+        switch state {
+        case .starting:
+            voiceStatus?.text = "Waiting for microphone permission…"
+            voiceControl?.setTitle("Cancel", for: .normal)
+            busy = true
+        case .recording:
+            voiceStatus?.text = "Listening. Tap Stop when finished."
+            voiceControl?.setTitle("Stop", for: .normal)
+            busy = true
+        case .processing:
+            voiceStatus?.text = "Transcribing locally…"
+            voiceControl?.setTitle("Cancel", for: .normal)
+            busy = true
+        case .idle:
+            voiceStatus?.text = pendingVoice ?? "Tap Record to dictate. No audio leaves your phone."
+            voiceControl?.setTitle(pendingVoice == nil ? "Record" : "Insert", for: .normal)
+            busy = false
+        case .failed(let message):
+            voiceStatus?.text = message
+            voiceControl?.setTitle("Retry", for: .normal)
+            busy = false
+        }
+        voiceLanguagePicker?.isEnabled = !busy
+        voiceButton.setImage(UIImage(systemName: state == .recording ? "stop.circle.fill" : "mic"), for: .normal)
+        voiceButton.tintColor = state == .recording ? .systemRed : .label
+        voiceButton.accessibilityLabel = state == .recording ? "Stop recording" : "Voice typing"
+    }
+
+    private func stopVoice() {
+        voiceToken = UUID()
+        voiceSession?.cancel()
+        voiceDestination = nil
+        pendingVoice = nil
+        voiceState = .idle
+        voiceButton.setImage(UIImage(systemName: "mic"), for: .normal)
+        voiceButton.tintColor = .label
+        voiceButton.accessibilityLabel = "Voice typing"
     }
 
     private func captureIfChanged() {
@@ -211,6 +535,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         if let failure = result.failureMessage { showFailure(failure) }
         refreshHistory()
+        refreshSuggestions()
     }
 
     private func copyText() {
@@ -273,6 +598,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func show(_ newPanel: Panel) {
+        if panel == .voice && newPanel != .voice { stopVoice() }
         stopDeleting()
         hidePreview()
         pendingRowTap = nil
@@ -285,12 +611,15 @@ final class KeyboardViewController: UIInputViewController {
         switch panel {
         case .keys: buildKeys()
         case .emoji: buildEmoji()
+        case .voice: buildVoice()
         case .history:
             bodyStack.addArrangedSubview(table)
             bodyStack.addArrangedSubview(bottomRow(history: true))
             refreshHistory(force: true)
         }
+        pressedSuggestion = nil
         updateActions()
+        refreshSuggestions()
     }
 
     private func key(_ title: String, icon: String? = nil, special: Bool = false, action: @escaping () -> Void) -> UIButton {
@@ -368,7 +697,11 @@ final class KeyboardViewController: UIInputViewController {
         stack.axis = .horizontal
         stack.spacing = 4
         stack.distribution = equal ? .fillEqually : .fill
-        if let h = height { stack.heightAnchor.constraint(equalToConstant: h).isActive = true }
+        if let h = height {
+            let constraint = stack.heightAnchor.constraint(equalToConstant: h)
+            constraint.priority = UILayoutPriority(750)
+            constraint.isActive = true
+        }
         return stack
     }
 
@@ -402,6 +735,7 @@ final class KeyboardViewController: UIInputViewController {
             applyAutoCapitalization()
             if oldShift != shift { refreshLetterKeys() }
         }
+        refreshSuggestions()
     }
 
     private func buildKeys() {
@@ -508,8 +842,8 @@ final class KeyboardViewController: UIInputViewController {
         emojiCollection = grid
         bodyStack.addArrangedSubview(grid)
         if emojiSearching {
-            let height = grid.heightAnchor.constraint(equalToConstant: 45)
-            height.priority = UILayoutPriority(999)
+            let height = grid.heightAnchor.constraint(equalToConstant: 38)
+            height.priority = UILayoutPriority(751)
             height.isActive = true
             buildSearchKeys()
         } else {
@@ -539,14 +873,14 @@ final class KeyboardViewController: UIInputViewController {
                     self.emojiQuery.removeLast(); self.refreshEmojiResults()
                 })
             }
-            bodyStack.addArrangedSubview(row(buttons, height: 34))
+            bodyStack.addArrangedSubview(row(buttons, height: 32))
         }
         let space = key("space") { [weak self] in self?.emojiQuery.append(" "); self?.refreshEmojiResults() }
         let done = key("Done", special: true) { [weak self] in
             self?.emojiSearching = false; self?.show(.emoji)
         }
         done.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        bodyStack.addArrangedSubview(row([space, done], height: 34, equal: false))
+        bodyStack.addArrangedSubview(row([space, done], height: 32, equal: false))
     }
 
     private func bottomRow(history: Bool) -> UIStackView {
@@ -608,10 +942,12 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 dragX += CGFloat(steps) * 6
                 feedback.selectionChanged()
+                refreshSuggestions()
             }
         case .ended, .cancelled, .failed:
             v.backgroundColor = .systemBackground
             (v as? UIButton)?.setTitle("ClipHistory", for: .normal)
+            refreshSuggestions()
         default: break
         }
     }
@@ -642,6 +978,7 @@ final class KeyboardViewController: UIInputViewController {
             applyAutoCapitalization()
             refreshLetterKeys()
         }
+        refreshSuggestions()
     }
 
     private func stopDeleting() { deleteTimer?.invalidate(); deleteTimer = nil }
@@ -739,6 +1076,7 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
             UIDevice.current.playInputClick()
             feedback.selectionChanged()
             refreshHistory()
+            refreshSuggestions()
         }
     }
 }
