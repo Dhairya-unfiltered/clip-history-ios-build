@@ -62,7 +62,10 @@
    }
    if(first<0||last-first<1600)throw Error("No clear speech detected.");
    // Trim long leading/trailing silence, preserve a 100 ms pad around speech.
-   const trimmed=pcm.slice(Math.max(0,first-1600),Math.min(pcm.length,last+1600));
+   const edge=0.4*16000;
+   const start=first>edge?Math.max(0,first-3200):0;
+   const end=pcm.length-last>edge?Math.min(pcm.length,last+3200):pcm.length;
+   const trimmed=pcm.subarray(start,end);
    return {pcm:trimmed,activeDuration:(last-first)/16000};
  }
  // A long recording may switch between Gujarati and Hindi in separate
