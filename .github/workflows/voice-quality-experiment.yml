@@ -1,0 +1,26 @@
+name: Test automatic offline voice
+on:
+  push:
+    branches: [voice-quality-fix]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/prepare-voice-assets.sh
+      - run: bash scripts/test-voice-engine.sh
+  web:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/prepare-voice-wasm.sh
+      - run: |
+          say -o /tmp/voice.aiff "Please send the blue report tomorrow."
+          afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/voice.aiff /tmp/voice.wav
+          python3 -c 'import wave; w=wave.open("/tmp/voice.wav","rb"); open("/tmp/voice.pcm","wb").write(w.readframes(w.getnframes()))'
+          node Tests/VoiceWASMNodeTest.cjs /tmp/voice.pcm
+          node Tests/VoiceWASMPageTest.cjs /tmp/voice.pcm
