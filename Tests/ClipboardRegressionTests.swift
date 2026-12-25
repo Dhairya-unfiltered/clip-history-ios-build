@@ -116,7 +116,11 @@ struct ClipboardRegressionTests {
             try check(engine.copy(access: true, selection: long, clipboard: board) == .copied, "long copy failed")
             try check(engine.paste(access: true, clipboard: board) { value = $0 } == .pasted, "long paste failed")
             try check(exact(value, long), "long text lost bytes")
-            try check(f.store().items.first.map { exact($0.text, long) } == true, "long content was not persisted")
+            let reopened = f.store()
+            guard let persistedRow = reopened.items.first, let full = reopened.resolve(persistedRow) else {
+                throw TestFailure(description: "long content was not persisted")
+            }
+            try check(exact(full.text, long), "persisted long content was truncated")
         }
 
         test("Canonically equivalent but byte-distinct text stays distinct") {
