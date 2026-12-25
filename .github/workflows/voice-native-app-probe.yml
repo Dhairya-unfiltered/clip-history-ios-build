@@ -1,0 +1,13 @@
+name: Native Shruti app runtime probe
+on:
+  push:
+    branches: [voice-app-web]
+permissions: {contents: read}
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/prepare-native-voice.sh
+      - run: nm -u NativeVoiceAssets/ios-arm64/libcactus.a | sort -u | tail -100
