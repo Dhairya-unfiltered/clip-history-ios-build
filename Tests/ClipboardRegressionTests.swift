@@ -305,6 +305,26 @@ struct ClipboardRegressionTests {
             try check(try Data(contentsOf: db) == bad, "damaged database bytes changed")
         }
 
+        test("Confirmed corrupt SQLite can recover only by verified quarantine") {
+            let f = try Fixture()
+            let db = f.url.deletingPathExtension().appendingPathExtension("sqlite3")
+            let bad = Data("damaged SQLite bytes".utf8)
+            try bad.write(to: db)
+            // A retired legacy file must not be restored on explicit reset.
+            let old = HistoryItem(id: UUID(), text: "retired clip", capturedAt: Date(timeIntervalSince1970: 10))
+            try JSONEncoder().encode([old]).write(to: f.url)
+            let store = f.store()
+            try check(store.canRecover && !store.capture("blocked"), "actual corruption not blocked")
+            try check(store.recoverCorruptDatabase(), "confirmed recovery failed")
+            try check(!store.canRecover && store.recoveryNotice != nil && store.items.isEmpty, "fresh recovery not initialized")
+            let folder = f.folder.appendingPathComponent("History-Recovery")
+            let copies = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            try check(copies.contains { (try? Data(contentsOf: $0.appendingPathComponent(db.lastPathComponent))) == bad }, "verified quarantined original absent")
+            try check(FileManager.default.fileExists(atPath: f.url.path), "legacy source was unexpectedly destroyed")
+            try check(store.capture("new history") && f.store().items.map(\.text) == ["new history"], "fresh history did not persist or replayed legacy")
+            try check(!store.recoverCorruptDatabase(), "healthy store allowed destructive recovery")
+        }
+
         test("Copy success with storage failure is reported separately from write failure") {
             let f = try Fixture(), store = f.store(), board = FakeClipboard()
             let large = String(repeating: "E", count: HistoryStore.maxClipBytes + 1)
@@ -475,16 +495,17 @@ struct ClipboardRegressionTests {
             board.replace(.text("first snapshot"))
             let engine = ClipboardEngine(store: store)
             var result: ClipboardOutcome?
+            var callbackOnMain = false
             var output = ""
             engine.pasteAsync(access: true, clipboard: board, insert: { output = $0 }) {
-                try? check(Thread.isMainThread, "DB completion didn't return to UI thread")
+                callbackOnMain = Thread.isMainThread
                 result = $0
             }
             try check(output == "first snapshot" && result == nil, "paste blocked on disk")
             board.replace(.text("second snapshot"))
             let deadline = Date().addingTimeInterval(5)
             while result == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
-            try check(result == .pasted && store.items.first?.text == "first snapshot" && board.reads == 1, "async exact snapshot lost")
+            try check(result == .pasted && callbackOnMain && store.items.first?.text == "first snapshot" && board.reads == 1, "async exact snapshot lost")
             var next: ClipboardOutcome?
             engine.pollAsync(access: true, clipboard: board) { next = $0 }
             while next == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
