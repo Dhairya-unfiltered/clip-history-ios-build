@@ -43,6 +43,15 @@ struct FloatingCaptureBatch: Codable, Equatable {
         return nil
     }
 
+    /// For user-initiated resume/recovery checks; regular capture checks encoded bytes
+    /// in the single atomic save rather than encoding twice per copied item.
+    var persistedLimitProblem: Limit? {
+        if let raw = limitProblem { return raw }
+        guard let encoded = try? JSONEncoder().encode(self),
+              encoded.count <= Self.maximumEncodedBytes else { return .encodedTooLarge }
+        return nil
+    }
+
     /// Exact UTF-8 is the identity for a copy, matching the keyboard semantics.
     /// Construct and validate a candidate without changing the prior committed batch.
     func capturing(_ text: String, at date: Date = Date()) throws -> Self {
