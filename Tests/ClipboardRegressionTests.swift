@@ -271,42 +271,58 @@ struct ClipboardRegressionTests {
             try check(first.reload() && Set(first.items.map(\.text)) == ["from first", "from second"], "lost a concurrent writer")
         }
 
-        test("Corrupt legacy preferences are preserved, not silently rewritten") {
+        test("Corrupt legacy preferences are quarantined, not silently rewritten") {
             let f = try Fixture()
             let bad = Data("not valid JSON".utf8)
             f.defaults.set(bad, forKey: "clipboard-history-v1")
             let store = f.store()
-            try check(store.lastError != nil && !store.capture("new"), "overwrote corrupt legacy")
-            try check(f.defaults.data(forKey: "clipboard-history-v1") == bad && !FileManager.default.fileExists(atPath: f.url.path), "corrupt source was destroyed")
+            try check(store.recoveryNotice != nil && store.capture("new"), "corrupt legacy prevented safe new storage")
+            try check(f.defaults.data(forKey: "clipboard-history-v1") == bad, "corrupt source was destroyed")
+            let recovery = f.folder.appendingPathComponent("History-Recovery")
+            let preserved = try FileManager.default.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil)
+            try check(preserved.contains { (try? Data(contentsOf: $0)) == bad }, "missing exact recovery copy")
         }
 
-        test("Corrupt file retains last good memory and prevents destructive writes") {
-            let f = try Fixture(), store = f.store()
-            _ = store.capture("saved before failure")
-            let bad = Data("malformed".utf8)
+        test("Malformed legacy file rolls back partial migration and preserves source") {
+            let f = try Fixture()
+            let bad = Data("[{malformed".utf8)
             try bad.write(to: f.url)
-            try check(!store.reload() && store.items.first?.text == "saved before failure", "reload dropped known data")
-            try check(!store.capture("must not overwrite"), "overwrote damaged state")
-            try check(try Data(contentsOf: f.url) == bad, "the damaged source changed")
+            let store = f.store()
+            try check(store.recoveryNotice != nil && store.items.isEmpty, "missing legacy recovery notice")
+            try check(store.capture("new safe history"), "fresh storage should remain usable")
+            try check(try Data(contentsOf: f.url) == bad, "damaged legacy source changed")
+            let reopened = f.store()
+            try check(reopened.recoveryNotice != nil && reopened.items.first?.text == "new safe history", "migration repeated or recovery notice lost")
+        }
+
+        test("Corrupt SQLite remains untouched; no automatic destructive reset") {
+            let f = try Fixture()
+            let db = f.url.deletingPathExtension().appendingPathExtension("sqlite3")
+            let bad = Data("not sqlite data".utf8)
+            try bad.write(to: db)
+            let store = f.store()
+            try check(store.lastError != nil && !store.capture("must not overwrite"), "overwrote corrupt SQLite")
+            try check(try Data(contentsOf: db) == bad, "damaged database bytes changed")
         }
 
         test("Copy success with storage failure is reported separately from write failure") {
             let f = try Fixture(), store = f.store(), board = FakeClipboard()
-            try Data("bad".utf8).write(to: f.url)
+            let large = String(repeating: "E", count: HistoryStore.maxClipBytes + 1)
             let engine = ClipboardEngine(store: store)
-            try check(engine.copy(access: true, selection: "exact", clipboard: board) == .copiedNotSaved, "storage failure hidden")
-            if case .text(let value) = board.content { try check(value == "exact", "successful copy was not retained") }
+            try check(engine.copy(access: true, selection: large, clipboard: board) == .copiedNotSaved, "storage capacity hidden")
+            if case .text(let value) = board.content { try check(value == large, "successful copy was not retained") }
             else { throw TestFailure(description: "copy disappeared") }
+            try check(store.items.isEmpty, "large copy was silently truncated")
         }
 
-        test("Paste can still insert exact text when history save fails, with honest result") {
+        test("Paste still inserts exact text when history save exceeds clip limit") {
             let f = try Fixture(), store = f.store(), board = FakeClipboard()
-            try Data("bad".utf8).write(to: f.url)
-            board.replace(.text("safe paste"))
+            let large = String(repeating: "P", count: HistoryStore.maxClipBytes + 1)
+            board.replace(.text(large))
             let engine = ClipboardEngine(store: store)
             var result = ""
             try check(engine.paste(access: true, clipboard: board) { result = $0 } == .pastedNotSaved, "save failure hidden")
-            try check(result == "safe paste", "text was not pasted")
+            try check(result == large && store.items.isEmpty, "large paste was truncated or saved incorrectly")
         }
 
         test("Multi-delete is by UUID; deletion does not target reordered neighboring rows") {
@@ -366,6 +382,115 @@ struct ClipboardRegressionTests {
             try check(state.items.count == 2 && Set(state.items.map(\.id)).count == 2, "duplicate row identity")
         }
 
+        test("Deferred construction opens nothing until explicitly requested") {
+            let f = try Fixture()
+            let store = HistoryStore(defaults: f.defaults, fileURL: f.url, deferOpen: true)
+            try check(store.items.isEmpty && !FileManager.default.fileExists(atPath: store.databaseURL!.path), "opened database during keyboard initialization")
+            var result: Bool?
+            store.reloadAsync { result = $0 }
+            try check(result == nil, "async reload completed synchronously on UI")
+            let deadline = Date().addingTimeInterval(5)
+            while result == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+            try check(result == true && FileManager.default.fileExists(atPath: store.databaseURL!.path), "async initialization failed")
+        }
+
+        test("SQLite recopy identity and fresh process clipboard checkpoint") {
+            let f = try Fixture(), store = f.store(), board = FakeClipboard()
+            board.replace(.text("first"))
+            let initial = ClipboardEngine(store: store)
+            try check(initial.poll(access: true, clipboard: board) == .captured, "first copy missing")
+            let firstID = store.items.first!.id
+            // A new keyboard process must not trust a persisted changeCount.
+            // Emulate device reset/new clipboard service with the same count.
+            board.content = .text("new after restart")
+            let resumed = ClipboardEngine(store: f.store())
+            try check(resumed.poll(access: true, clipboard: board) == .captured, "equal old changeCount dropped a new copy")
+            try check(store.reload() && store.items.count == 2, "restart copy missing")
+            board.replace(.text("first"))
+            try check(resumed.poll(access: true, clipboard: board) == .captured, "recopy failed")
+            try check(store.reload() && store.items.count == 2 && store.items.first?.id == firstID, "recopy duplicated identity")
+        }
+
+        test("Thousands of clips persist while each page stays bounded") {
+            let f = try Fixture(), store = f.store()
+            let start = Date()
+            let total = 2_500
+            for offset in stride(from: 0, to: total, by: 250) {
+                let rows = (offset..<offset + 250).map { index in
+                    HistoryItem(id: UUID(), text: "clip-\(index)-" + String(repeating: "x", count: 96),
+                                capturedAt: Date(timeIntervalSince1970: Double(index)))
+                }
+                try check(store.importHistory(rows), "bulk history import failed")
+            }
+            let importedAt = Date()
+            let reopened = f.store()
+            var seen = Set<UUID>()
+            var pages = 0
+            repeat {
+                pages += 1
+                try check(reopened.items.count <= HistoryStore.maxPageRows, "row page exceeded capacity")
+                try check(reopened.items.reduce(0) { $0 + $1.text.utf8.count } <= HistoryStore.maxPageBytes, "page exceeded byte budget")
+                for item in reopened.items { try check(seen.insert(item.id).inserted, "duplicate across pages") }
+                if !reopened.hasOlder { break }
+                try check(reopened.showOlder(), "failed to load older page")
+                try check(pages <= 30, "page loop did not terminate")
+            } while true
+            try check(seen.count == total && pages == 25 && reopened.hasNewer, "archived older rows lost")
+            try check(reopened.showNewer() && reopened.items.count == 100, "newer page navigation failed")
+            try check(reopened.showNewest() && !reopened.hasNewer && reopened.hasOlder, "newest reset failed")
+            for index in 0..<20 { try check(reopened.capture("fresh-\(index)"), "incremental capture failed") }
+            let finished = Date()
+            print("SQLite performance: \(total) batch imports \(importedAt.timeIntervalSince(start))s; bounded paging + 20 incremental writes \(finished.timeIntervalSince(importedAt))s")
+            try check(reopened.items.first?.text == "fresh-19" && reopened.items.count <= HistoryStore.maxPageRows, "recent data or memory bounds invalid")
+        }
+
+        test("Long visible previews resolve to full exact bytes, never to shortened text") {
+            let f = try Fixture(), store = f.store()
+            let exactText = String(repeating: "👩🏽‍💻e\u{301}", count: 600)
+            try check(store.capture(exactText), "long clip save failed")
+            let displayed = store.items.first!
+            try check(displayed.isPreviewOnly && displayed.text.utf8.count < exactText.utf8.count, "display used entire clip")
+            try check(HistoryPresentation.resolve(displayed, in: store.items) == nil, "preview could be inserted directly")
+            try check(store.resolve(displayed).map { exact($0.text, exactText) && !$0.isPreviewOnly } == true, "full exact value unavailable")
+            try check(store.remove(ids: [displayed.id]), "delete preview by ID failed")
+            try check(store.resolve(displayed) == nil, "deleted preview still resolved")
+        }
+
+        test("Oversized old legacy clip stays durable and is never partially inserted") {
+            let f = try Fixture()
+            let huge = HistoryItem(id: UUID(), text: String(repeating: "Z", count: HistoryStore.maxClipBytes + 1), capturedAt: Date(timeIntervalSince1970: 10))
+            try JSONEncoder().encode([huge]).write(to: f.url)
+            let store = f.store()
+            try check(store.items.first?.id == huge.id && store.items.first?.isPreviewOnly == true, "large migrated clip lost")
+            try check(store.resolve(store.items.first!) == nil && store.lastError != nil, "large clip was partially inserted")
+            try check(store.capture("new"), "oversize recovery blocked unrelated saves")
+            let reopened = f.store()
+            try check(reopened.items.contains { $0.id == huge.id && $0.contentBytes == huge.text.utf8.count }, "large original was not preserved")
+        }
+
+        test("Async clipboard snapshot is exact and completes on main without blocking the tap") {
+            let f = try Fixture()
+            let store = HistoryStore(defaults: f.defaults, fileURL: f.url, deferOpen: true)
+            let board = FakeClipboard()
+            board.replace(.text("first snapshot"))
+            let engine = ClipboardEngine(store: store)
+            var result: ClipboardOutcome?
+            var output = ""
+            engine.pasteAsync(access: true, clipboard: board, insert: { output = $0 }) {
+                try? check(Thread.isMainThread, "DB completion didn't return to UI thread")
+                result = $0
+            }
+            try check(output == "first snapshot" && result == nil, "paste blocked on disk")
+            board.replace(.text("second snapshot"))
+            let deadline = Date().addingTimeInterval(5)
+            while result == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+            try check(result == .pasted && store.items.first?.text == "first snapshot" && board.reads == 1, "async exact snapshot lost")
+            var next: ClipboardOutcome?
+            engine.pollAsync(access: true, clipboard: board) { next = $0 }
+            while next == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+            try check(next == .captured && store.items.map(\.text) == ["second snapshot", "first snapshot"], "new copy missed during async save")
+        }
+
         test("Emoji catalog search, keywords, custom alias and typo fallback") {
             let data = try Data(contentsOf: URL(fileURLWithPath: "SharedResources/EmojiCatalog.json"))
             let catalog = EmojiCatalog(data: data, maxVersion: 16)
@@ -375,6 +500,12 @@ struct ClipboardRegressionTests {
             try check(catalog.search("my private nickname", aliases: ["🚀": "my private nickname"]).first?.emoji == "🚀", "custom alias not first")
             try check(catalog.search("grining", aliases: [:]).contains { $0.emoji == "😀" }, "typo fallback missing")
             try check(catalog.search("love", aliases: [:], limit: -1).isEmpty, "invalid result limit")
+            try check(catalog.search("", aliases: [:], limit: 2).count <= 2, "blank query flooded emoji grid")
+            try check(catalog.search("😀", aliases: [:], limit: 0).isEmpty, "direct emoji ignored zero limit")
+            let page1 = catalog.browsePage(offset: 0, limit: 12)
+            let page2 = catalog.browsePage(offset: 12, limit: 12)
+            try check(page1.count == 12 && page2.count == 12 && Set(page1.map(\.id)).isDisjoint(with: Set(page2.map(\.id))), "emoji page overlap or wrong size")
+            try check(catalog.browsePage(offset: catalog.entries.count, limit: 20).isEmpty, "emoji page exceeded catalog bounds")
         }
 
         print("Clipboard regression tests: \(passed) passed, \(failures.count) failed")
