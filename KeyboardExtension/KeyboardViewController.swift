@@ -114,6 +114,8 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         refreshHistory()
         captureIfChanged()
+        applyAutoCapitalization()
+        if panel == .keys { show(.keys) }
         timer?.invalidate()
         let t = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in
             self?.captureIfChanged()
@@ -254,11 +256,35 @@ final class KeyboardViewController: UIInputViewController {
         return stack
     }
 
+    private func applyAutoCapitalization() {
+        guard !symbols, !capsLock else { return }
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        switch textDocumentProxy.autocapitalizationType ?? .sentences {
+        case .allCharacters: shift = true
+        case .words: shift = before.isEmpty || before.last?.isWhitespace == true
+        case .sentences:
+            let trimmed = before.trimmingCharacters(in: .whitespaces)
+            shift = trimmed.isEmpty || trimmed.last == "\n" ||
+                (before.last?.isWhitespace == true && (trimmed.last == "." || trimmed.last == "?" || trimmed.last == "!"))
+        default: shift = false
+        }
+    }
+
     private func type(_ text: String) {
-        textDocumentProxy.insertText(text)
-        if shift && !capsLock && !symbols {
-            shift = false
-            if panel == .keys { show(.keys) }
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        // Standard double-space shortcut, only in ordinary sentence-capitalized fields.
+        if text == " ", textDocumentProxy.autocapitalizationType == .sentences,
+           before.last == " ", before.dropLast().last?.isLetter == true,
+           (textDocumentProxy.selectedText ?? "").isEmpty {
+            textDocumentProxy.deleteBackward()
+            textDocumentProxy.insertText(". ")
+        } else {
+            textDocumentProxy.insertText(text)
+        }
+        if panel == .keys && !symbols && !capsLock {
+            let oldShift = shift
+            applyAutoCapitalization()
+            if oldShift != shift { show(.keys) }
         }
     }
 
