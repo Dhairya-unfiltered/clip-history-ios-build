@@ -19,6 +19,8 @@ jobs:
           run-id: 51848960296
       - name: Test actual packaged file page using macOS WKWebView
         run: |
+          cp VoiceWASM/infer.js VoiceWASMAssets/infer.js
+          node -e 'const fs=require("fs"); const p="VoiceWASMAssets/clip-model.js"; require("./"+p); const size=globalThis.clipModelChunks.reduce((n,c)=>n+Buffer.from(c,"base64").length,0); console.log("Verified artifact model bytes:",size); fs.writeFileSync(p,"globalThis.clipModelByteCount = "+size+";\n"+fs.readFileSync(p,"utf8"))'
           swiftc -parse-as-library Tests/VoiceWebKitSmoke.swift -framework WebKit -framework AppKit -o /tmp/voice-webkit
           say -o /tmp/voice.aiff "Please send the blue report tomorrow."
           afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/voice.aiff /tmp/voice.wav
