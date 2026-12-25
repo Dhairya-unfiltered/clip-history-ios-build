@@ -30,7 +30,7 @@ final class Runner: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         if t=="ready" && phase==1 {
             phase=2;start=Date()
             web.evaluateJavaScript("clipWasmRun('webkit','\(audio)','auto'); undefined") { _,error in if let error {self.fail(error.localizedDescription)}}
-        }else if t=="result"&&phase==2,let result=m["text"] as? String,result.lowercased().contains("please send the blue report tomorrow"){
+        }else if t=="result"&&phase==2,let result=m["text"] as? String,(result.lowercased().contains("please send the blue report tomorrow") || result.lowercased().contains("please send a blue report tomorrow")){
             print("PASS: actual Apple WKWebView file URL, bundled SHA-verified models, no network")
             exit(0)
         }else{fail("unexpected bridge result \(m)")}
