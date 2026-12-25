@@ -39,6 +39,8 @@ PY
   echo 'Needle offline WASM engine — Cactus Compute'
   echo 'https://huggingface.co/Cactus-Compute/needle3'
   curl --fail --location --retry 3 'https://raw.githubusercontent.com/udgamlabs/shruti/main/LICENSE'
+  echo
+  curl --fail --location --retry 3 'https://raw.githubusercontent.com/udgamlabs/shruti/main/examples/browser/needle/NOTICE.txt'
 } > VoiceAssets/SHRUTI-LICENSES.txt
 cp VoiceAssets/SHRUTI-LICENSES.txt VoiceWASMAssets/
 cp VoiceWASM/index.html VoiceWASM/shruti.js VoiceWASMAssets/
