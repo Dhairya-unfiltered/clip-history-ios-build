@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 @main struct VoiceEngineSmoke {
     static func main() throws {
@@ -32,7 +33,16 @@ import Foundation
             })
         }
         print("PASS: Latin transliteration leaves English words present")
-        let result = try VoiceSpeechEngine.transcribe(file: audio, model: model, language: .english)
+        let result: String
+        if model.lastPathComponent.contains("tiny") {
+            let file = try AVAudioFile(forReading: audio, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+            try file.read(into: buffer)
+            let samples = Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
+            result = try VoiceSpeechEngine.transcribe(samples: samples, model: model, language: .english, compact: true)
+        } else {
+            result = try VoiceSpeechEngine.transcribe(file: audio, model: model, language: .english)
+        }
         let lower = result.lowercased()
         print("Synthetic speech result: " + result)
         precondition(lower.contains("report") && lower.contains("tomorrow"), "Expected recognizable synthetic speech")
