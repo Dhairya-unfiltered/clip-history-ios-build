@@ -39,6 +39,31 @@ async function main(){
    assert.match(messages[0].text,expected);
    assert.ok(elapsed<2000,"Short utterance exceeds CI target");
  }
+
+ // Additional real Indian-English test rows are intentionally observational:
+ // lexical accuracy may differ; recording evidence is not an accuracy pass.
+ for(const name of ["real-en0","real-en2","real-en3","real-en4"]){
+   const p=(process.argv[2]||"benchmark")+"/"+name+".pcm";
+   if(!fs.existsSync(p))continue;
+   messages=[];const start=Date.now();
+   await clipWasmRun(name,fs.readFileSync(p).toString("base64"),"auto");
+   console.log("SHRUTI PAGE OBSERVATION",name,Date.now()-start,"ms",JSON.stringify(messages[0]),"reference",fs.readFileSync(p.replace(".pcm",".txt"),"utf8"));
+   assert.equal(messages.length,1);assert.ok(["result","error"].includes(messages[0].type));
+ }
+ const dir=(process.argv[2]||"benchmark");
+ const three=["real-hi1","real-gu3","real-hi3"].map(name=>dir+"/"+name+".pcm");
+ if(three.every(f=>fs.existsSync(f))){
+   const pause=Buffer.alloc(32000);
+   const pcm=Buffer.concat([fs.readFileSync(three[0]),pause,fs.readFileSync(three[1]),pause,fs.readFileSync(three[2])]);
+   messages=[];const start=Date.now();
+   await clipWasmRun("long-switch",pcm.toString("base64"),"auto");
+   console.log("SHRUTI PAGE LONG SWITCH",pcm.length/32000,"seconds audio",Date.now()-start,"ms",JSON.stringify(messages[0]));
+   assert.equal(messages.length,1);
+   assert.equal(messages[0].type,"result");
+   assert.match(messages[0].text,/एक तरह से.*પ્રેમचंद|एक तरह से.*प्रेमचंद/);
+   assert.match(messages[0].text,/ચાર.*round/);
+   assert.match(messages[0].text,/एकदम level/);
+ }
  console.log("PASS: two bundled models, actual inference, offline bridge, confidence rejection and mixed routing.");
 }
 main().catch(e=>{console.error(e,messages);process.exit(1)});
