@@ -1,0 +1,57 @@
+name: Inspect existing keyboard crash report
+on:
+  push:
+    branches: [keyboard-startup-smoke]
+    paths: [.github/workflows/keyboard-crash-symbolize.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  crash:
+    runs-on: macos-15
+    timeout-minutes: 7
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Actual-keyboard-simulator-evidence
+          run-id: 51856377612
+          github-token: ${{ github.token }}
+          path: evidence
+      - name: Faulting thread and app frames
+        run: |
+          echo 'Report listing'
+          find evidence -maxdepth 2 -type f | head -60
+          result="$(find evidence -name '*.xcresult' -type d | head -1)"
+          if [ -n "$result" ]; then
+            xcrun xcresulttool export diagnostics --path "$result" --output-path diagnostics || true
+          fi
+          python3 - <<'PY'
+          import pathlib,json,re
+          reports=sorted(list(pathlib.Path('evidence').rglob('*.ips'))+list(pathlib.Path('diagnostics').rglob('*.ips'))+list(pathlib.Path('diagnostics').rglob('*.crash')))
+          print('Crash report paths:',reports)
+          for p in reports:
+              if 'ClipboardHistory' not in p.name:continue
+              print('\nREPORT',p)
+              raw=p.read_text(errors='replace')
+              try:
+                  dec=json.JSONDecoder()
+                  a,end=dec.raw_decode(raw)
+                  b=raw[end:].lstrip()
+                  j=json.loads(b) if b else a
+              except Exception:
+                  print(raw[:32000]);continue
+              print('exception',j.get('exception'),'termination',j.get('termination'),'asi',j.get('asi'),'faultingThread',j.get('faultingThread'))
+              ft=j.get('faultingThread',0); images=j.get('usedImages',[])
+              threads=j.get('threads',[])
+              for i,t in enumerate(threads):
+                  if not (i==ft or t.get('triggered')):continue
+                  print('Faulting thread',i,t.get('queue'))
+                  for f in t.get('frames',[]):
+                      idx=f.get('imageIndex')
+                      im=images[idx] if isinstance(idx,int) and idx<len(images) else {}
+                      print(im.get('name'), f)
+          for p in pathlib.Path('evidence').glob('*.log'):
+              for line in p.read_text(errors='replace').splitlines():
+                  if re.search(r'Fatal error|precondition|Swift runtime failure|assertion failure|uncaught exception|crash.*ClipboardHistoryKeyboard|ClipboardHistoryKeyboard.*SIGTRAP',line,re.I):
+                      print(line[:1500])
+          PY
