@@ -13,7 +13,14 @@ require("../VoiceWASMAssets/clip-model.js");
 require("../VoiceWASMAssets/infer.js");
 (async()=>{
  const pcm = fs.readFileSync(process.argv[2]).toString("base64");
- await globalThis.clipWasmRun("test", pcm, "en");
+ const ready = await globalThis.clipWasmPrepare("test");
+ assert.strictEqual(ready,true);
+ assert.strictEqual(messages.length,1);
+ assert.strictEqual(messages[0].type,"ready");
+ messages = [];
+ const start = Date.now();
+ await globalThis.clipWasmRun("test", pcm, "auto");
+ console.log("Warm automatic WebKit inference ms:",Date.now()-start);
  assert.strictEqual(messages.length,1);
  assert.strictEqual(messages[0].id,"test");
  assert.strictEqual(messages[0].type,"result");
