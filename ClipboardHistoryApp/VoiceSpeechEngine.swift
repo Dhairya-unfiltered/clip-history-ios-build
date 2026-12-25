@@ -84,10 +84,8 @@ enum VoiceSpeechEngine {
 
         var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         params.n_threads = Int32(max(1, min(compact ? 2 : 4, ProcessInfo.processInfo.activeProcessorCount)))
-        if compact {
-            params.audio_ctx = Int32(min(1500, (samples.count + 319) / 320 + 20))
-            params.temperature_inc = 0
-        }
+        // Retain the original encoder context and fallback settings. A reduced audio_ctx
+        // caused repeated phrases during the actual tiny-model smoke test.
         params.translate = false
         params.no_context = true
         params.no_timestamps = true
