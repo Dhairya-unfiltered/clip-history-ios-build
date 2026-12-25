@@ -25,8 +25,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
                 names.allSatisfy { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
             }
             let primary = contains(["needle.js", "shruti-wasm-bytes.js", "shruti-hi-bytes.js", "shruti-gu-bytes.js", "shruti.js"])
-            let legacy = contains(["clip-voice.js", "clip-model.js", "infer.js"])
-            if FileManager.default.fileExists(atPath: page.path), primary || legacy { return page }
+            if FileManager.default.fileExists(atPath: page.path), primary { return page }
         }
         return nil
     }
@@ -238,7 +237,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
         } else if type == "result" {
             guard ready, callback != nil, let value = event["text"] as? String,
                   value.utf8.count <= 16384 else { return }
-            let result = VoiceSpeechEngine.romanize(value, language: language)
+            let result = VoiceText.romanize(value, language: language)
             if result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 fail("No clear speech detected. Try again.")
             } else {

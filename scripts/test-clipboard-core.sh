@@ -13,3 +13,5 @@ swiftc -O Shared/KeyboardTypingRules.swift Tests/KeyboardTypingTests.swift -o "$
 "$TMP_DIR/typing-tests"
 swiftc -O Shared/LearnedWords.swift Tests/LearnedWordsTests.swift -o "$TMP_DIR/learn-tests"
 "$TMP_DIR/learn-tests"
+swiftc -O Shared/VoiceText.swift Tests/VoiceTextTests.swift -o "$TMP_DIR/voice-text-tests"
+"$TMP_DIR/voice-text-tests"

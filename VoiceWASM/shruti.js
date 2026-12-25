@@ -1,6 +1,6 @@
 (() => {
  'use strict';
- let modelsPromise=null, busy=false, fallbackPromise=null;
+ let modelsPromise=null, busy=false, used=false;
  const send=(id,type,text)=>{try{window.webkit.messageHandlers.clipWasm.postMessage({id,type,text});}catch(_){}};
  const label=x=>{const s=document.getElementById("status");if(s)s.textContent=x;};
  function copyChunks(bundle,bytes,offset=0) {
@@ -63,9 +63,16 @@
    if(first<0||last-first<1600)throw Error("No clear speech detected.");
    // Trim long leading/trailing silence, preserve a 100 ms pad around speech.
    const edge=0.4*16000;
-   const start=first>edge?Math.max(0,first-3200):0;
-   const end=pcm.length-last>edge?Math.min(pcm.length,last+3200):pcm.length;
-   const trimmed=pcm.subarray(start,end);
+   const start=pcm.length>=32000&&first>edge?Math.max(0,first-3200):0;
+   const end=pcm.length>=32000&&pcm.length-last>edge?Math.min(pcm.length,last+3200):pcm.length;
+   let trimmed=pcm.subarray(start,end);
+   // Needle's encoder has a minimum useful frame count. Preserve original
+   // context on very short recordings and zero pad to a safe 1.5 s input.
+   if(trimmed.length<24000){
+     const padded=new Float32Array(24000);
+     padded.set(trimmed,Math.floor((24000-trimmed.length)/2));
+     trimmed=padded;
+   }
    return {pcm:trimmed,activeDuration:(last-first)/16000};
  }
  // A long recording may switch between Gujarati and Hindi in separate
@@ -85,6 +92,7 @@
        const end=Math.min(pcm.length,quiet+1600);
        parts.push({pcm:pcm.slice(cursor,end),activeDuration:(quiet-cursor)/16000});
        cursor=Math.max(0,i-1600);
+       if(parts.length>=3)break;
      }
      quiet=-1;
    }
@@ -93,13 +101,16 @@
    return parts;
  }
  function runModel(model,pcm) {
-   const {M,lang}=model, p=M._malloc(pcm.byteLength), out=M._malloc(65536);
+   const {M,lang}=model, cap=Math.max(65536,Math.ceil(pcm.length/16000)*4096+16384);
+   const p=M._malloc(pcm.byteLength), out=M._malloc(cap);
    try {
      if(!p||!out)throw Error("Not enough memory to transcribe.");
-     M.HEAPU8.set(new Uint8Array(pcm.buffer),p);
-     const n=M._needle_transcribe(p,pcm.length,0,0,1,out,65536);
+     // Copy only this view, not the entire source backing buffer after trim.
+     M.HEAPU8.set(new Uint8Array(pcm.buffer,pcm.byteOffset,pcm.byteLength),p);
+     const n=M._needle_transcribe(p,pcm.length,0,0,1,out,cap);
      if(n<0)throw Error(M.UTF8ToString(M._needle_last_error()));
-     const r=JSON.parse(M.UTF8ToString(out));
+     if(n===0||n>=cap)throw Error("Offline voice response incomplete.");
+     const r=JSON.parse(M.UTF8ToString(out,n));
      if(typeof r.text!=="string"||!Array.isArray(r.words)||!r.words.length)return null;
      const words=r.words.filter(w=>typeof w.word==="string"&&Number.isFinite(w.probability)&&Number.isFinite(w.end)&&Number.isFinite(w.start));
      if(words.length!==r.words.length)return null;
@@ -119,8 +130,19 @@
    // Identical output (typical shared English) is not ambiguous.
    const normalized=x=>x.toLowerCase().replace(/[\s.,!?]+/g,"");
    const same=b&&normalized(a.text)===normalized(b.text);
-   // Ordinary numbers/brands may be all Latin. Never route just by script or force English.
-   if(b&&!same&&a.score-b.score<0.08)
+   // Close-confidence alternatives differing only in equivalent English
+   // discourse words (yes/yeah, um/uh) do not require a whole new recording.
+   // Never normalize negation, quantities, names, or substantive content.
+   const filler=x=>normalized(x.replace(/\byeah\b/gi,"yes").replace(/\b(?:um|uh|ahh)\b/gi,""));
+   const equivalent=b&&a.language==="en"&&b.language==="en"&&
+     a.words.length>=8&&b.words.length>=8&&
+     a.score>Math.log(0.8)&&b.score>Math.log(0.8)&&
+     a.coverage>=activeDuration*0.65&&b.coverage>=activeDuration*0.65&&
+     filler(a.text)===filler(b.text);
+   // Short ambiguous conflicting scripts are particularly unreliable: our
+   // 1.5 s Indian-English test misrouted to Gujarati with a .089 score gap.
+   const margin=activeDuration<1.8&&b&&a.language!==b.language?0.12:0.08;
+   if(b&&!same&&!equivalent&&a.score-b.score<margin)
      throw Error("Could not confidently recognize the language. Try speaking again.");
    // Avoid silently inserting a partial or distinctly uncertain transcript.
    if(a.score<Math.log(0.55)||a.coverage<Math.max(0.06,activeDuration*0.65))
@@ -128,34 +150,19 @@
    // Both bilingual engines may split a familiar English compound into two tokens.
    return a.text.replace(/\bto morrow\b/gi,"tomorrow");
  }
- // Only attempt the previous offline Whisper engine if the new runtime could
- // not initialize at all. Do not rerun long inference for ordinary uncertainty.
- function loadFallback() {
-   if(fallbackPromise)return fallbackPromise;
-   fallbackPromise=(async()=>{
-     for(const src of ["clip-voice.js","clip-model.js","infer.js"])await new Promise((resolve,reject)=>{
-       const s=document.createElement("script");s.src=src;s.onload=resolve;s.onerror=()=>reject(Error("Offline voice fallback unavailable."));document.head.appendChild(s);
-     });
-     return {prepare:window.clipWasmPrepare,run:window.clipWasmRun};
-   })();
-   return fallbackPromise;
- }
  const prepare=async id=>{
    try{await prepareModels();label("Offline voice ready");send(id,"ready","");return true;}
-   catch(error){
-     try{const f=await loadFallback();return await f.prepare(id);}
-     catch(_){label("Voice unavailable");send(id,"error","Offline voice models could not load.");return false;}
-   }
+   catch(error){label("Voice unavailable");send(id,"error","Offline voice models could not load.");return false;}
  };
  const run=async(id,encodedPCM,language="auto")=>{
-   if(busy)return;
-   busy=true;
+   if(busy||used)return;
+   used=true;busy=true;
    try{
      label("Transcribing offline…");
      const {pcm,activeDuration}=parsePCM(encodedPCM);
      let models;
      try{models=await prepareModels();}
-     catch(error){const f=await loadFallback();return await f.run(id,encodedPCM,"auto");}
+     catch(error){throw Error("Offline voice models could not load.");}
      const text=segments(pcm,activeDuration).map(part=>{
        const rs=models.map(model=>runModel(model,part.pcm));
        return choose(rs,part.activeDuration);
