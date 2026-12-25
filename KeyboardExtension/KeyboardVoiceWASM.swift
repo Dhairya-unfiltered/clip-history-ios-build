@@ -1,6 +1,14 @@
 import UIKit
 import WebKit
 
+/// Native result from the local speech engine. Confidence is advisory: an uncertain
+/// transcript can be reviewed and explicitly inserted, but must never auto-insert.
+struct VoiceRecognitionResult {
+    let text: String
+    let requiresReview: Bool
+    let reviewReason: String?
+}
+
 /// All large model/inference allocations are in WebKit's separate process.
 /// A model may be warmed while a user is visibly recording, but this page never captures audio.
 final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
@@ -42,7 +50,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
     private var pcm: String?
     private var language: VoiceLanguage = .english
     private var prepared: ((Result<Void, Error>) -> Void)?
-    private var callback: ((Result<String, Error>) -> Void)?
+    private var callback: ((Result<VoiceRecognitionResult, Error>) -> Void)?
     private var timeout: Timer?
     private var navigationAllowed = false
     private var evaluation: Task<Void, Never>?
@@ -51,7 +59,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
 
     /// A cold start is also supported if prewarming did not complete during recording.
     func start(in container: UIView, samples: [Float], language: VoiceLanguage,
-               completion: @escaping (Result<String, Error>) -> Void) {
+               completion: @escaping (Result<VoiceRecognitionResult, Error>) -> Void) {
         prepare(in: container, language: language) { result in
             if case .failure(let error) = result { completion(.failure(error)) }
         }
@@ -95,7 +103,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
 
     /// The user has stopped the microphone. If model preparation is still in flight,
     /// queue this bounded PCM until the same context is ready; never start a second model load.
-    func transcribe(samples: [Float], completion: @escaping (Result<String, Error>) -> Void) {
+    func transcribe(samples: [Float], completion: @escaping (Result<VoiceRecognitionResult, Error>) -> Void) {
         guard view != nil, callback == nil, samples.count >= 5600, samples.count <= maximumFrames else {
             cancel()
             completion(.failure(Failure(message: "Local keyboard voice isn't available or no clear speech.")))
@@ -161,7 +169,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
         navigationAllowed = false
     }
 
-    private func finish(_ text: String) {
+    private func finish(_ text: VoiceRecognitionResult) {
         let send = callback
         cancel()
         send?(.success(text))
@@ -234,14 +242,22 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
             prepared = nil
             notify?(.success(()))
             runPending()
-        } else if type == "result" {
+        } else if type == "result" || type == "review" {
             guard ready, callback != nil, let value = event["text"] as? String,
                   value.utf8.count <= 16384 else { return }
             let result = VoiceText.romanize(value, language: language)
             if result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 fail("No clear speech detected. Try again.")
             } else {
-                finish(result)
+                let reasons: Set<String> = [
+                    "Only a partial confidence check was possible. Review before inserting.",
+                    "Language was uncertain. Review before inserting.",
+                    "Some words may be inaccurate or missing. Review before inserting.",
+                    "Some of the recording could not be transcribed. Review before inserting."
+                ]
+                let supplied = event["reason"] as? String ?? ""
+                let reviewReason = type == "review" ? (reasons.contains(supplied) ? supplied : "Review before inserting.") : nil
+                finish(VoiceRecognitionResult(text: result, requiresReview: type == "review", reviewReason: reviewReason))
             }
         } else if type == "error" {
             // Only preserve known short human-facing messages from our signed local
@@ -249,6 +265,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
             let allowed: Set<String> = [
                 "No clear speech detected.",
                 "No clear speech detected. Try again.",
+                "No speech could be transcribed. Try again.",
                 "Could not confidently recognize the language. Try speaking again.",
                 "Speech was unclear or incomplete. Try speaking again.",
                 "Offline voice models could not load.",
