@@ -25,7 +25,7 @@
       }
       globalThis.clipModelChunks = [];
       module.FS.close(stream);
-      if (offset !== 32166155) throw new Error("Offline voice model missing or incomplete.");
+      if (offset !== globalThis.clipModelByteCount || offset < 30000000 || offset > 35000000) throw new Error("Offline voice model missing or incomplete.");
       const ptr = module._malloc(raw.length);
       if (!ptr) throw new Error("Not enough memory to transcribe.");
       for (let i=0;i<raw.length;i++) module.HEAPU8[ptr+i] = raw.charCodeAt(i);
