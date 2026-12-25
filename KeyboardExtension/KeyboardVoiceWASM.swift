@@ -1,8 +1,8 @@
 import UIKit
 import WebKit
 
-/// Optional direct voice path; all large model/inference allocations are in WebKit's
-/// WebContent process, not the keyboard extension. The microphone has already stopped.
+/// All large model/inference allocations are in WebKit's separate process.
+/// A model may be warmed while a user is visibly recording, but this page never captures audio.
 final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     struct Failure: LocalizedError {
         let message: String
@@ -24,34 +24,41 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
     private var token = UUID()
     private var pcm: String?
     private var language: VoiceLanguage = .english
+    private var prepared: ((Result<Void, Error>) -> Void)?
     private var callback: ((Result<String, Error>) -> Void)?
     private var timeout: Timer?
     private var navigationAllowed = false
     private var evaluation: Task<Void, Never>?
+    private var ready = false
+    private var preparing = false
 
+    /// A cold start is also supported if prewarming did not complete during recording.
     func start(in container: UIView, samples: [Float], language: VoiceLanguage,
                completion: @escaping (Result<String, Error>) -> Void) {
+        prepare(in: container, language: language) { result in
+            if case .failure(let error) = result { completion(.failure(error)) }
+        }
+        guard view != nil else { return }
+        transcribe(samples: samples, completion: completion)
+    }
+
+    /// Call only while the visible voice UI is active. Prepare a persistent local WASM model context,
+    /// without giving model page microphone permission or sending any audio.
+    func prepare(in container: UIView, language: VoiceLanguage,
+                 completion: @escaping (Result<Void, Error>) -> Void) {
         cancel()
-        guard let page = Self.pageURL, container.window != nil,
-              samples.count >= 5600, samples.count <= 160000 else {
+        guard let page = Self.pageURL, container.window != nil else {
             completion(.failure(Failure(message: "Local keyboard voice isn't available.")))
             return
         }
         token = UUID()
-        let current = token
         self.language = language
-        callback = completion
-        // Never place the model in native memory; only a bounded ≤320 KB PCM buffer crosses.
-        var bytes = Data(capacity: samples.count * 2)
-        for frame in samples {
-            let clipped = frame.isFinite ? min(32767, max(-32768, (frame * 32768).rounded())) : 0
-            let value = UInt16(bitPattern: Int16(clipped))
-            bytes.append(UInt8(truncatingIfNeeded: value))
-            bytes.append(UInt8(truncatingIfNeeded: value >> 8))
-        }
-        pcm = bytes.base64EncodedString()
+        prepared = completion
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        // WebKit owns process assignment; fresh pool and separate file origin avoid intentionally
+        // sharing the microphone's inline page. The keyboard never loads weights into its process.
+        config.processPool = WKProcessPool()
         config.userContentController.add(WeakWASMHandler(owner: self), name: "clipWasm")
         let panel = WKWebView(frame: container.bounds, configuration: config)
         panel.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -65,12 +72,54 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
         view = panel
         container.addSubview(panel)
         navigationAllowed = true
-        // Native timeout remains responsive even while the WebContent process is computing.
-        timeout = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
-            guard let self = self, self.token == current else { return }
-            self.finish(.failure(Failure(message: "Local voice took too long. Try a shorter dictation.")))
-        }
+        scheduleTimeout(seconds: 15, message: "Local voice model couldn't prepare in time. Try a shorter recording.")
         panel.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+    }
+
+    /// The user has stopped the microphone. If model preparation is still in flight,
+    /// queue this bounded PCM until the same context is ready; never start a second model load.
+    func transcribe(samples: [Float], completion: @escaping (Result<String, Error>) -> Void) {
+        guard view != nil, callback == nil, samples.count >= 5600, samples.count <= 160000 else {
+            cancel()
+            completion(.failure(Failure(message: "Local keyboard voice isn't available or no clear speech.")))
+            return
+        }
+        callback = completion
+        // Never place the model in native memory; only a bounded ≤320 KB PCM buffer crosses.
+        var bytes = Data(capacity: samples.count * 2)
+        for frame in samples {
+            let clipped = frame.isFinite ? min(32767, max(-32768, (frame * 32768).rounded())) : 0
+            let value = UInt16(bitPattern: Int16(clipped))
+            bytes.append(UInt8(truncatingIfNeeded: value))
+            bytes.append(UInt8(truncatingIfNeeded: value >> 8))
+        }
+        pcm = bytes.base64EncodedString()
+        runPending()
+    }
+
+    private func scheduleTimeout(seconds: TimeInterval, message: String) {
+        let current = token
+        timeout?.invalidate()
+        timeout = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            guard let self = self, self.token == current else { return }
+            self.fail(message)
+        }
+    }
+
+    private func runPending() {
+        guard ready, let panel = view, let audio = pcm else { return }
+        pcm = nil
+        let current = token, lang = language.rawValue
+        scheduleTimeout(seconds: 20, message: "Local voice took too long. Try a shorter dictation.")
+        evaluation = Task { @MainActor [weak self] in
+            do {
+                _ = try await panel.callAsyncJavaScript("await window.clipWasmRun(id, pcm, lang); return true;",
+                    arguments: ["id": current.uuidString, "pcm": audio, "lang": lang], in: nil, contentWorld: .page)
+            } catch {
+                guard let self = self, self.token == current else { return }
+                self.fail("Local voice engine couldn't run in WebKit.")
+            }
+        }
     }
 
     func cancel() {
@@ -89,13 +138,27 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
         view = nil
         pcm = nil
         callback = nil
+        prepared = nil
+        ready = false
+        preparing = false
         navigationAllowed = false
     }
 
-    private func finish(_ result: Result<String, Error>) {
+    private func finish(_ text: String) {
         let send = callback
         cancel()
-        send?(result)
+        send?(.success(text))
+    }
+
+    private func fail(_ message: String) {
+        let result = callback
+        let prep = prepared
+        let error = Failure(message: message)
+        cancel()
+        // If Stop already queued audio, only report the transcription failure;
+        // otherwise the caller can keep recording and retry a cold load after Stop.
+        if let result = result { result(.failure(error)) }
+        else { prep?(.failure(error)) }
     }
 
     deinit {
@@ -116,45 +179,55 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
         decisionHandler(.deny) // inference page must never access the microphone
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard view === webView, let audio = pcm else { return }
+        guard view === webView, !preparing, !ready else { return }
+        preparing = true
         let current = token
-        pcm = nil
-        let lang = language.rawValue
         evaluation = Task { @MainActor [weak self] in
             do {
-                _ = try await webView.callAsyncJavaScript("await window.clipWasmRun(id, pcm, lang); return true;",
-                    arguments: ["id": current.uuidString, "pcm": audio, "lang": lang], in: nil, contentWorld: .page)
+                _ = try await webView.callAsyncJavaScript("await window.clipWasmPrepare(id); return true;",
+                    arguments: ["id": current.uuidString], in: nil, contentWorld: .page)
             } catch {
                 guard let self = self, self.token == current else { return }
-                self.finish(.failure(Failure(message: "Local voice engine couldn't start in WebKit.")))
+                self.fail("Local voice model couldn't prepare in WebKit.")
             }
         }
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if view === webView { finish(.failure(Failure(message: "Local voice assets couldn't open."))) }
+        if view === webView { fail("Local voice assets couldn't open.") }
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if view === webView { finish(.failure(Failure(message: "Local voice assets couldn't open."))) }
+        if view === webView { fail("Local voice assets couldn't open.") }
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if view === webView { finish(.failure(Failure(message: "iOS stopped local voice processing. Try a shorter dictation."))) }
+        if view === webView { fail("iOS stopped local voice processing. Try a shorter dictation.") }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let panel = view, message.webView === panel, message.frameInfo.isMainFrame,
               message.frameInfo.request.url?.standardizedFileURL == Self.pageURL?.standardizedFileURL,
               let event = message.body as? [String: Any], event["id"] as? String == token.uuidString,
-              let type = event["type"] as? String,
-              let value = event["text"] as? String, value.utf8.count <= 16384 else { return }
-        if type == "result" {
+              let type = event["type"] as? String else { return }
+        if type == "ready" {
+            guard preparing, !ready else { return }
+            preparing = false
+            ready = true
+            timeout?.invalidate()
+            timeout = nil
+            let notify = prepared
+            prepared = nil
+            notify?(.success(()))
+            runPending()
+        } else if type == "result" {
+            guard ready, callback != nil, let value = event["text"] as? String,
+                  value.utf8.count <= 16384 else { return }
             let result = VoiceSpeechEngine.romanize(value, language: language)
             if result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                finish(.failure(Failure(message: "No clear speech detected. Try again.")))
+                fail("No clear speech detected. Try again.")
             } else {
-                finish(.success(result))
+                finish(result)
             }
         } else if type == "error" {
-            finish(.failure(Failure(message: "Offline voice could not finish. Try again or use ClipHistory Voice.")))
+            fail("Offline voice could not finish. Try again.")
         }
     }
 }
