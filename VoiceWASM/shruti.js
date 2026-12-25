@@ -1,6 +1,6 @@
 (() => {
  'use strict';
- let modelsPromise=null, busy=false, used=false, fallbackPromise=null;
+ let modelsPromise=null, busy=false, used=false;
  const send=(id,type,text)=>{try{window.webkit.messageHandlers.clipWasm.postMessage({id,type,text});}catch(_){}};
  const label=x=>{const s=document.getElementById("status");if(s)s.textContent=x;};
  function copyChunks(bundle,bytes,offset=0) {
@@ -150,27 +150,9 @@
    // Both bilingual engines may split a familiar English compound into two tokens.
    return a.text.replace(/\bto morrow\b/gi,"tomorrow");
  }
- // Only attempt the previous offline Whisper engine if the new runtime could
- // not initialize at all. Do not rerun long inference for ordinary uncertainty.
- function loadFallback() {
-   if(fallbackPromise)return fallbackPromise;
-   fallbackPromise=(async()=>{
-     for(const src of ["clip-voice.js","clip-model.js","infer.js"])await new Promise((resolve,reject)=>{
-       const s=document.createElement("script");s.src=src;s.onload=resolve;s.onerror=()=>reject(Error("Offline voice fallback unavailable."));document.head.appendChild(s);
-     });
-     const fallback={prepare:window.clipWasmPrepare,run:window.clipWasmRun};
-     // Keep the outer one-session guard even after loading the legacy script.
-     window.clipWasmPrepare=prepare;window.clipWasmRun=run;
-     return fallback;
-   })();
-   return fallbackPromise;
- }
  const prepare=async id=>{
    try{await prepareModels();label("Offline voice ready");send(id,"ready","");return true;}
-   catch(error){
-     try{const f=await loadFallback();return await f.prepare(id);}
-     catch(_){label("Voice unavailable");send(id,"error","Offline voice models could not load.");return false;}
-   }
+   catch(error){label("Voice unavailable");send(id,"error","Offline voice models could not load.");return false;}
  };
  const run=async(id,encodedPCM,language="auto")=>{
    if(busy||used)return;
@@ -180,7 +162,7 @@
      const {pcm,activeDuration}=parsePCM(encodedPCM);
      let models;
      try{models=await prepareModels();}
-     catch(error){const f=await loadFallback();return await f.run(id,encodedPCM,"auto");}
+     catch(error){throw Error("Offline voice models could not load.");}
      const text=segments(pcm,activeDuration).map(part=>{
        const rs=models.map(model=>runModel(model,part.pcm));
        return choose(rs,part.activeDuration);
