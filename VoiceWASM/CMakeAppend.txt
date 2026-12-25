@@ -12,6 +12,6 @@ target_link_options(clip_voice PRIVATE
     "-sMAXIMUM_MEMORY=536870912"
     "-sALLOW_MEMORY_GROWTH=1"
     "-sFORCE_FILESYSTEM=1"
-    "-sEXPORTED_FUNCTIONS=['_clip_transcribe','_clip_result','_clip_error','_malloc','_free']"
+    "-sEXPORTED_FUNCTIONS=['_clip_prepare','_clip_transcribe','_clip_result','_clip_error','_malloc','_free']"
     "-sEXPORTED_RUNTIME_METHODS=['FS','ccall','UTF8ToString']"
 )
