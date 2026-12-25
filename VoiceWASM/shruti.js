@@ -107,10 +107,15 @@
      if(!p||!out)throw Error("Not enough memory to transcribe.");
      // Copy only this view, not the entire source backing buffer after trim.
      M.HEAPU8.set(new Uint8Array(pcm.buffer,pcm.byteOffset,pcm.byteLength),p);
+     // The C return value is status/count, not reliably the JSON byte length.
+     // Read only the actual NUL-terminated result within our allocated buffer.
+     M.HEAPU8.fill(0,out,out+cap);
      const n=M._needle_transcribe(p,pcm.length,0,0,1,out,cap);
-     if(n<0)throw Error(M.UTF8ToString(M._needle_last_error()));
-     if(n===0||n>=cap)throw Error("Offline voice response incomplete.");
-     const r=JSON.parse(M.UTF8ToString(out,n));
+     if(n<0)throw Error("Offline voice failed.");
+     if(out+cap>M.HEAPU8.length)throw Error("Offline voice response incomplete.");
+     const end=M.HEAPU8.subarray(out,out+cap).indexOf(0);
+     if(end<=0)throw Error("Offline voice response incomplete.");
+     const r=JSON.parse(M.UTF8ToString(out,end));
      if(typeof r.text!=="string"||!Array.isArray(r.words)||!r.words.length)return null;
      const words=r.words.filter(w=>typeof w.word==="string"&&Number.isFinite(w.probability)&&Number.isFinite(w.end)&&Number.isFinite(w.start));
      if(words.length!==r.words.length)return null;
