@@ -5,10 +5,21 @@ struct HistoryItem: Codable, Equatable, Identifiable {
     let id: UUID
     let text: String
     let capturedAt: Date
+    /// Display-only row preview; resolve against durable storage before inserting full text.
+    let previewOnly: Bool?
+    let contentDigest: String?
+    let contentBytes: Int?
+    var isPreviewOnly: Bool { previewOnly == true }
+
+    init(id: UUID, text: String, capturedAt: Date, previewOnly: Bool? = nil,
+         contentDigest: String? = nil, contentBytes: Int? = nil) {
+        self.id = id; self.text = text; self.capturedAt = capturedAt; self.previewOnly = previewOnly
+        self.contentDigest = contentDigest; self.contentBytes = contentBytes
+    }
 
     static func == (lhs: HistoryItem, rhs: HistoryItem) -> Bool {
-        lhs.id == rhs.id && lhs.capturedAt == rhs.capturedAt &&
-        lhs.text.utf8.elementsEqual(rhs.text.utf8)
+        lhs.id == rhs.id && lhs.capturedAt == rhs.capturedAt && lhs.isPreviewOnly == rhs.isPreviewOnly && lhs.contentDigest == rhs.contentDigest &&
+        lhs.contentBytes == rhs.contentBytes && lhs.text.utf8.elementsEqual(rhs.text.utf8)
     }
 }
 
@@ -94,7 +105,8 @@ struct HistoryPresentation {
     }
 
     static func resolve(_ displayed: HistoryItem, in current: [HistoryItem]) -> HistoryItem? {
-        current.first { $0.id == displayed.id && $0.text.utf8.elementsEqual(displayed.text.utf8) }
+        guard !displayed.isPreviewOnly else { return nil }
+        return current.first { !$0.isPreviewOnly && $0.id == displayed.id && $0.text.utf8.elementsEqual(displayed.text.utf8) }
     }
 }
 
@@ -149,6 +161,8 @@ final class ClipboardEngine {
     private let onAliases: ([String: String]) -> Void
     private(set) var handledCount: Int?
     private var blockedCount: Int?
+    private var pending = Set<Int>()
+    private var pendingBytes = 0
 
     init(store: HistoryStore, handledCount: Int? = nil, onHandled: @escaping (Int) -> Void = { _ in },
          onAliases: @escaping ([String: String]) -> Void = { _ in }) {
@@ -237,5 +251,101 @@ final class ClipboardEngine {
             if result == .storageFailed { return .pastedNotSaved }
         }
         return .pasted
+    }
+    // UIKit clipboard access and text insertion remain on the caller's (main)
+    // thread. The database work runs on the store's serial worker queue.
+    func pollAsync(access: Bool, clipboard: ClipboardPort, completion: @escaping (ClipboardOutcome) -> Void) {
+        guard access else { completion(.noChange); return }
+        let count = clipboard.changeCount
+        guard count != handledCount, count != blockedCount, !pending.contains(count) else {
+            completion(.noChange); return
+        }
+        saveAsync(clipboard.read(), clipboard: clipboard, completion: completion)
+    }
+
+    func copyAsync(access: Bool, selection: String?, clipboard: ClipboardPort, completion: @escaping (ClipboardOutcome) -> Void) {
+        guard access else { completion(.unavailable); return }
+        guard let text = selection, !text.isEmpty else { completion(.noSelection); return }
+        guard let count = clipboard.writeText(text) else { completion(.copyFailed); return }
+        saveAsync(ClipboardRead(count: count, content: .text(text)), clipboard: clipboard) { result in
+            completion(result == .captured ? .copied : .copiedNotSaved)
+        }
+    }
+
+    func pasteAsync(access: Bool, clipboard: ClipboardPort, insert: (String) -> Void,
+                    completion: @escaping (ClipboardOutcome) -> Void) {
+        guard access else { completion(.unavailable); return }
+        let read = clipboard.read()
+        let text: String?
+        switch read.content {
+        case .text(let value): text = value
+        case .transfer(_, let value): text = value
+        default: saveAsync(read, clipboard: clipboard, completion: completion); return
+        }
+        guard let text = text, !text.isEmpty else {
+            saveAsync(read, clipboard: clipboard) { completion($0 == .storageFailed ? .storageFailed : .empty) }
+            return
+        }
+        // Always insert exactly the explicitly requested clipboard snapshot,
+        // even if persistence fails or another process changes the clipboard.
+        insert(text)
+        if (handledCount != read.count || blockedCount == read.count), !pending.contains(read.count) {
+            saveAsync(read, clipboard: clipboard) { completion($0 == .storageFailed ? .pastedNotSaved : .pasted) }
+        } else { completion(.pasted) }
+    }
+
+    private func saveAsync(_ read: ClipboardRead, clipboard: ClipboardPort,
+                           completion: @escaping (ClipboardOutcome) -> Void) {
+        let payloadBytes: Int
+        switch read.content {
+        case .text(let text): payloadBytes = text.utf8.count
+        case .transfer(let transfer, _):
+            payloadBytes = transfer.items.reduce(into: 0) { total, item in
+                total = min(HistoryStore.maxTransferBytes + 1, total + min(item.text.utf8.count, HistoryStore.maxTransferBytes + 1))
+            }
+        default: completion(save(read)); return // no storage in these cases
+        }
+        if pending.contains(read.count) { completion(.noChange); return }
+        if payloadBytes > HistoryStore.maxTransferBytes {
+            // Permanently oversized for this snapshot. Suppress repeated
+            // giant reads on the same polling count; explicit paste still works.
+            blockedCount = read.count
+            completion(.storageFailed)
+            return
+        }
+        guard pending.count < 16 && pendingBytes + payloadBytes <= HistoryStore.maxTransferBytes else {
+            // Do not declare a busy or oversized capture saved, nor mark the
+            // current count handled. A later poll may retry a still-live copy.
+            completion(.storageFailed); return
+        }
+        switch read.content {
+        case .text(let text) where text.isEmpty:
+            handled(read.count); completion(.empty); return
+        case .transfer(let transfer, _) where transfer.origin == "keyboard":
+            handled(read.count); completion(.imported); return
+        default: break
+        }
+        pending.insert(read.count)
+        pendingBytes += payloadBytes
+        let finished: (Bool, ClipboardOutcome) -> Void = { [weak self] ok, success in
+            guard let self = self else { completion(ok ? success : .storageFailed); return }
+            self.pending.remove(read.count)
+            self.pendingBytes = max(0, self.pendingBytes - payloadBytes)
+            // A late completion must not overwrite the checkpoint of a newer copy.
+            if clipboard.changeCount == read.count {
+                if ok { self.handled(read.count) } else { self.blockedCount = read.count }
+            }
+            completion(ok ? success : .storageFailed)
+        }
+        switch read.content {
+        case .text(let text):
+            store.captureAsync(text) { ok in finished(ok, .captured) }
+        case .transfer(let transfer, _):
+            store.importHistoryAsync(transfer.items, deleted: transfer.deletions ?? [:]) { [weak self] ok in
+                if ok && transfer.origin != "legacy" { self?.onAliases(transfer.emojiAliases) }
+                finished(ok, .imported)
+            }
+        default: finished(false, .storageFailed)
+        }
     }
 }

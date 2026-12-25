@@ -7,20 +7,77 @@ private final class ClickInputView: UIInputView, UIInputViewAudioFeedback {
 
 /// Keep the visual key gap, but accept touches in the adjoining half-gap.
 /// No giant overlapping hit regions or autocorrection of typed letters.
-private final class TouchKeyButton: UIButton {
+private class TouchKeyButton: UIButton {
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         guard isEnabled, !isHidden else { return false }
         return bounds.insetBy(dx: -1.5, dy: -1.5).contains(point)
     }
 }
 
+/// Track the actual finger, not a UILongPressGestureRecognizer that cancels
+/// UIButton's touch-up on stationary holds. Accessibility activation is a tap.
+private final class SpaceKeyButton: TouchKeyButton {
+    private var tracker = SpaceHoldTracker()
+    private weak var activeTouch: UITouch?
+    var onStart: (() -> Void)?
+    var onCursor: ((Int) -> Void)?
+    var onFinish: (() -> Void)?
+    var onSpace: (() -> Void)?
+    var isTrackingFinger: Bool { activeTouch != nil }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard activeTouch == nil, let touch = touches.first, isEnabled else { return }
+        activeTouch = touch
+        tracker.begin(time: touch.timestamp, x: Double(touch.location(in: self).x))
+        onStart?()
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
+        let steps = tracker.move(time: touch.timestamp, x: Double(touch.location(in: self).x))
+        if steps != 0 { onCursor?(steps) }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
+        let point = touch.location(in: self)
+        let result = tracker.finish(time: touch.timestamp, x: Double(point.x), inside: self.point(inside: point, with: event))
+        activeTouch = nil
+        if result.offset != 0 { onCursor?(result.offset) }
+        onFinish?()
+        if result.insertSpace { onSpace?() }
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { cancelInput() }
+    func cancelInput() {
+        guard activeTouch != nil else { return }
+        activeTouch = nil
+        tracker.cancel()
+        onFinish?()
+    }
+    override func accessibilityActivate() -> Bool {
+        guard isEnabled else { return false }
+        onStart?(); onFinish?(); onSpace?()
+        return true
+    }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private enum Panel { case keys, history, emoji, voice, wordSettings }
-    private let store = HistoryStore.shared
+    private lazy var store = HistoryStore.shared // never open the database during controller construction
     private let toolbar = UIStackView()
     private let bodyStack = UIStackView()
     private let table = UITableView(frame: .zero, style: .plain)
     private let empty = UILabel()
+    private let historyPageBar = UIStackView()
+    private let historyNewer = UIButton(type: .system)
+    private let historyOlder = UIButton(type: .system)
+    private let historyNewest = UIButton(type: .system)
+    private let historyStatus = UILabel()
+    private let historyRecoveryButton = UIButton(type: .system)
+    private var recoveryArmed = false
+    private var documentRevision = 0
+    private var historyRefreshInFlight = false
+    private var historyPagingInFlight = false
+    private var historyTapInFlight = false
+    private var historyTapToken = UUID()
     private let clipboardButton = UIButton(type: .system)
     private let voiceButton = UIButton(type: .system)
     private var voiceSession: KeyboardVoiceSession?
@@ -30,6 +87,9 @@ final class KeyboardViewController: UIInputViewController {
     private weak var voiceStatus: UILabel?
     private weak var voiceControl: UIButton?
     private var pendingVoice: String?
+    private var pendingVoiceReason: String?
+    private weak var voiceReviewScroll: UIScrollView?
+    private weak var voiceReviewLabel: UILabel?
     private struct VoiceDestination: Equatable {
         let document: UUID
         let before: String?
@@ -43,8 +103,8 @@ final class KeyboardViewController: UIInputViewController {
     private let wordSettingsButton = UIButton(type: .custom)
     private var clearLearningArmed = false
     private var wordTracker = LearnedWordTracker()
-    private let learnedWords = LearnedWordsStore.shared
-    private let legacyDictionaryWords = WordDictionaryStore.load()
+    private lazy var learnedWords = LearnedWordsStore.shared
+    private lazy var legacyDictionaryWords = WordDictionaryStore.load()
     private lazy var suggestionEngine = WordSuggestionEngine(additionalWords: legacyDictionaryWords + learnedWords.rankedWords)
     private var suggestionButtons: [UIButton] = []
     private struct SuggestionBinding {
@@ -75,16 +135,41 @@ final class KeyboardViewController: UIInputViewController {
     private var noticeWork: DispatchWorkItem?
     private lazy var engine = ClipboardEngine(
         store: store,
-        handledCount: UserDefaults.standard.object(forKey: "keyboard-last-pasteboard-count") as? Int,
-        onHandled: { count in UserDefaults.standard.set(count, forKey: "keyboard-last-pasteboard-count") },
+        // Pasteboard changeCount is a process-local checkpoint, not a reboot-stable ID.
+        handledCount: nil,
         onAliases: { [weak self] aliases in
             self?.emojiAliases.replace(aliases)
             if self?.panel == .emoji { self?.refreshEmojiResults() }
         })
-    private var dragX: CGFloat = 0
+    private weak var activeSpaceButton: SpaceKeyButton?
+    private var keyboardVisible = false
+    private var lastKeyInteraction = ProcessInfo.processInfo.systemUptime
+    private var repeatingDelete = false
+    private var toolbarRefreshQueued = false
+    private var lastPasteboardCount: Int?
+    private var lastPasteboardAccess = false
+    private var editGlyph: String?
+    private var displayedShiftGlyph: String?
+    private lazy var shiftGlyphs = ["shift": UIImage(systemName:"shift"), "shift.fill": UIImage(systemName:"shift.fill"), "capslock.fill": UIImage(systemName:"capslock.fill")]
+    private struct CachedKeyLayout {
+        let view: UIStackView
+        let letters: [(UIButton, Character)]
+        let shift: UIButton
+        let space: SpaceKeyButton?
+        let needsGlobe: Bool
+    }
+    private var keyLayouts: [Int: CachedKeyLayout] = [:]
     private var copyButton: UIButton?
-    private let emojiCatalog = EmojiCatalog.shared
-    private let emojiAliases = EmojiAliases.shared
+    private var emojiCatalog: EmojiCatalog?
+    private var emojiCatalogLoading = false
+    private lazy var emojiAliases = EmojiAliases.shared
+    private var emojiPageOffset = 0
+    private let emojiPageSize = 150
+    private var emojiSearchGeneration = 0
+    private let emojiSearchQueue = DispatchQueue(label: "cliphistory.emoji-search", qos: .userInitiated)
+    private weak var emojiPageLabel: UILabel?
+    private weak var emojiPageBack: UIButton?
+    private weak var emojiPageNext: UIButton?
     private var emojiQuery = ""
     private var emojiSearching = false
     private var emojiResults: [EmojiEntry] = []
@@ -111,7 +196,7 @@ final class KeyboardViewController: UIInputViewController {
         toolbar.alignment = .center
         toolbar.spacing = 4
         bodyStack.axis = .vertical
-        bodyStack.spacing = 5
+        bodyStack.spacing = 3
         bodyStack.distribution = .fill
         suggestionBar.axis = .horizontal
         suggestionBar.alignment = .fill
@@ -217,35 +302,43 @@ final class KeyboardViewController: UIInputViewController {
         empty.textAlignment = .center
         empty.numberOfLines = 2
         table.backgroundView = empty
+        configureHistoryPaging()
         show(.keys)
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        refreshHistory()
-        captureIfChanged()
+        keyboardVisible = true
+        lastKeyInteraction = ProcessInfo.processInfo.systemUptime
+        lastPasteboardCount = nil
         applyAutoCapitalization()
         if panel == .keys { refreshLetterKeys() }
         wordTracker.reset()
         timer?.invalidate()
         let t = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in
-            self?.captureIfChanged()
-            if self?.panel == .history { self?.refreshHistory() }
-            self?.updateActions()
+            self?.idleMaintenance()
         }
-        RunLoop.main.add(t, forMode: .common)
+        // Do not run during UIKit touch tracking. Ordinary keyboard appearance
+        // is independent of opening/migrating history or loading emoji data.
+        RunLoop.main.add(t, forMode: .default)
         timer = t
-        updateActions()
-        refreshSuggestions()
+        queueToolbarRefresh()
+        queueSuggestionRefresh()
+        if panel == .history { refreshHistory(force: true) }
         feedback.prepare()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        keyboardVisible = false
         timer?.invalidate(); timer = nil
+        activeSpaceButton?.cancelInput()
         stopDeleting()
         hidePreview()
+        emojiSearchGeneration += 1
         pendingRowTap = nil
+        historyTapToken = UUID()
+        historyTapInFlight = false
         pressedSuggestion = nil
         wordTracker.reset()
         learnedWords.flush()
@@ -263,13 +356,15 @@ final class KeyboardViewController: UIInputViewController {
 
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
+        documentRevision &+= 1
         voiceContextChanged()
-        copyButton?.isEnabled = ClipboardEngine.copyEnabled(access: hasFullAccess, selection: hasFullAccess ? textDocumentProxy.selectedText : nil)
+        queueToolbarRefresh()
         queueSuggestionRefresh()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        documentRevision &+= 1
         voiceContextChanged()
         // Don't query UIPasteboard or rebuild toolbar icons for every keystroke.
         queueSuggestionRefresh()
@@ -287,15 +382,59 @@ final class KeyboardViewController: UIInputViewController {
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
     }
 
+    private func noteKeyInteraction() {
+        lastKeyInteraction = ProcessInfo.processInfo.systemUptime
+    }
+
+    private var maintenanceAllowed: Bool {
+        keyboardVisible && viewIfLoaded?.window != nil &&
+        KeyboardIdlePolicy.mayRunMaintenance(now: ProcessInfo.processInfo.systemUptime,
+           lastInput: lastKeyInteraction, repeatingDelete: repeatingDelete,
+           cursorDragging: activeSpaceButton?.isTrackingFinger == true)
+    }
+
+    private func idleMaintenance() {
+        guard maintenanceAllowed else { return }
+        captureIfChanged()
+        if panel == .history { refreshHistory() }
+        updateClipboardButtons()
+    }
+
+    private func queueToolbarRefresh() {
+        guard keyboardVisible, !toolbarRefreshQueued else { return }
+        toolbarRefreshQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.23) { [weak self] in
+            guard let self = self else { return }
+            self.toolbarRefreshQueued = false
+            guard self.maintenanceAllowed else { return }
+            self.updateClipboardButtons()
+        }
+    }
+
+    private func updateClipboardButtons(force: Bool = false) {
+        guard keyboardVisible else { return }
+        let access = hasFullAccess
+        let count = access ? clipboard.changeCount : 0
+        copyButton?.isEnabled = ClipboardEngine.copyEnabled(access: access, selection: access ? textDocumentProxy.selectedText : nil)
+        if force || lastPasteboardCount != count || lastPasteboardAccess != access {
+            lastPasteboardCount = count
+            lastPasteboardAccess = access
+            pasteButton.isEnabled = ClipboardEngine.pasteEnabled(access: access,
+                hasText: access && (clipboard.canPasteText || VoiceTransfer.hasPending))
+        }
+    }
+
     private func updateActions() {
-        copyButton?.isEnabled = ClipboardEngine.copyEnabled(access: hasFullAccess, selection: hasFullAccess ? textDocumentProxy.selectedText : nil)
-        pasteButton.isEnabled = ClipboardEngine.pasteEnabled(access: hasFullAccess, hasText: hasFullAccess && (clipboard.canPasteText || VoiceTransfer.hasPending))
+        // Appearance is based on panel/selection, not on clipboard polling.
         clipboardButton.backgroundColor = panel == .history ? .tertiarySystemFill : .clear
         editButton.isHidden = panel != .history
-        let icon = selecting ? (selected.isEmpty ? "xmark.circle" : "trash") : "checkmark.circle"
-        editButton.setImage(UIImage(systemName: icon), for: .normal)
-        editButton.accessibilityLabel = selecting ? (selected.isEmpty ? "Cancel selection" : "Delete selected clips") : "Select clips"
-        editButton.tintColor = selecting && !selected.isEmpty ? .systemRed : .label
+        if panel == .history {
+            let icon = selecting ? (selected.isEmpty ? "xmark.circle" : "trash") : "checkmark.circle"
+            if editGlyph != icon { editGlyph = icon; editButton.setImage(UIImage(systemName: icon), for: .normal) }
+            editButton.accessibilityLabel = selecting ? (selected.isEmpty ? "Cancel selection" : "Delete selected clips") : "Select clips"
+            editButton.tintColor = selecting && !selected.isEmpty ? .systemRed : .label
+        }
+        queueToolbarRefresh()
     }
 
     private var allowsSuggestions: Bool {
@@ -369,12 +508,12 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func queueSuggestionRefresh() {
-        guard !suggestionRefreshQueued else { return }
+        guard keyboardVisible, !suggestionRefreshQueued else { return }
         suggestionRefreshQueued = true
-        DispatchQueue.main.async { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
             guard let self = self else { return }
             self.suggestionRefreshQueued = false
-            guard self.viewIfLoaded?.window != nil else { return }
+            guard self.keyboardVisible, self.viewIfLoaded?.window != nil, !self.repeatingDelete else { return }
             self.refreshSuggestions()
         }
     }
@@ -383,6 +522,7 @@ final class KeyboardViewController: UIInputViewController {
         // Fixed strip height. The settings entry only occupies the strip when no
         // candidate exists, so the three autocomplete slots never squeeze or shift.
         suggestionBar.isHidden = panel != .keys
+        guard keyboardVisible else { return }
         guard !suggestionBar.isHidden, allowsSuggestions else {
             wordTracker.reset()
             suggestionBindings = []
@@ -466,7 +606,8 @@ final class KeyboardViewController: UIInputViewController {
         guard hasFullAccess else { showFailure("Enable Allow Full Access to use voice typing."); return }
         guard textDocumentProxy.isSecureTextEntry != true else { showFailure("Voice typing is unavailable here."); return }
         if panel == .voice {
-            voiceControlTapped()
+            if pendingVoice != nil { pendingVoice = nil; pendingVoiceReason = nil; beginVoice() }
+            else { voiceControlTapped() }
             return
         }
         // A mic tap always means record now, never paste a previously prepared result.
@@ -492,6 +633,25 @@ final class KeyboardViewController: UIInputViewController {
         captureHeight.isActive = true
         voiceCaptureView = capture
         bodyStack.addArrangedSubview(capture)
+        let scroll = UIScrollView()
+        scroll.backgroundColor = .tertiarySystemFill
+        scroll.layer.cornerRadius = 8
+        let transcript = UILabel()
+        transcript.numberOfLines = 0
+        transcript.font = .systemFont(ofSize: 15)
+        transcript.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(transcript)
+        NSLayoutConstraint.activate([
+            transcript.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 6),
+            transcript.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -6),
+            transcript.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 8),
+            transcript.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -8),
+            transcript.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -16)
+        ])
+        scroll.isHidden = true
+        voiceReviewScroll = scroll
+        voiceReviewLabel = transcript
+        bodyStack.addArrangedSubview(scroll)
         let status = UILabel()
         status.numberOfLines = 3
         status.font = .systemFont(ofSize: 13, weight: .medium)
@@ -525,6 +685,7 @@ final class KeyboardViewController: UIInputViewController {
         guard panel == .voice, let capture = voiceCaptureView, hasFullAccess,
               voiceSession?.busy != true else { return }
         pendingVoice = nil
+        pendingVoiceReason = nil
         voiceDestination = currentVoiceDestination
         voiceToken = UUID()
         let token = voiceToken
@@ -539,17 +700,18 @@ final class KeyboardViewController: UIInputViewController {
             session.start(in: capture, language: .automatic, onState: { [weak self] state in
                 guard let self = self, self.panel == .voice, self.voiceToken == token else { return }
                 self.updateVoiceState(state)
-            }, onResult: { [weak self] text in
+            }, onResult: { [weak self] result in
                 guard let self = self, self.panel == .voice, self.voiceToken == token else { return }
                 let destination = self.voiceDestination
                 // Stop was an explicit request to dictate. Auto-insert only at the unchanged cursor.
-                if let destination = destination, destination.contextIsKnown,
+                if !result.requiresReview, let destination = destination, destination.contextIsKnown,
                    self.currentVoiceDestination == destination {
                     self.show(.keys)
-                    self.type(text)
+                    self.type(result.text)
                     self.feedback.selectionChanged()
                 } else {
-                    self.pendingVoice = text
+                    self.pendingVoice = result.text
+                    self.pendingVoiceReason = result.reviewReason ?? "Review before inserting."
                     self.updateVoiceState(.idle)
                 }
             })
@@ -558,6 +720,10 @@ final class KeyboardViewController: UIInputViewController {
 
     private func updateVoiceState(_ state: KeyboardVoiceSession.State) {
         voiceState = state
+        let reviewing = state == .idle && pendingVoice != nil
+        voiceCaptureView?.isHidden = reviewing
+        voiceReviewScroll?.isHidden = !reviewing
+        voiceReviewLabel?.text = reviewing ? pendingVoice : nil
         switch state {
         case .starting:
             voiceStatus?.text = "Starting microphone…"
@@ -569,7 +735,7 @@ final class KeyboardViewController: UIInputViewController {
             voiceStatus?.text = "Transcribing locally…"
             voiceControl?.setTitle("Cancel", for: .normal)
         case .idle:
-            voiceStatus?.text = pendingVoice ?? "Tap Record to dictate. No audio leaves your phone."
+            voiceStatus?.text = pendingVoice == nil ? "Tap Record to dictate. No audio leaves your phone." : (pendingVoiceReason ?? "Review before inserting.")
             voiceControl?.setTitle(pendingVoice == nil ? "Record" : "Insert", for: .normal)
         case .failed(let message):
             voiceStatus?.text = message
@@ -577,7 +743,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         voiceButton.setImage(UIImage(systemName: state == .recording ? "stop.circle.fill" : "mic"), for: .normal)
         voiceButton.tintColor = state == .recording ? .systemRed : .label
-        voiceButton.accessibilityLabel = state == .recording ? "Stop recording" : "Voice typing"
+        voiceButton.accessibilityLabel = state == .recording ? "Stop recording" : (reviewing ? "Retry recording" : "Voice typing")
     }
 
     private func stopVoice() {
@@ -585,6 +751,7 @@ final class KeyboardViewController: UIInputViewController {
         voiceSession?.cancel()
         voiceDestination = nil
         pendingVoice = nil
+        pendingVoiceReason = nil
         voiceState = .idle
         voiceButton.setImage(UIImage(systemName: "mic"), for: .normal)
         voiceButton.tintColor = .label
@@ -592,49 +759,61 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func captureIfChanged() {
-        let result = engine.poll(access: hasFullAccess, clipboard: clipboard)
-        if result == .captured || result == .imported { refreshHistory() }
-        else if result == .storageFailed { showFailure(result.failureMessage ?? "History storage unavailable.") }
+        // Reading/validating the current pasteboard happens on main, but durable
+        // migration/capture and page refresh are on SQLite's serial worker.
+        engine.pollAsync(access: hasFullAccess, clipboard: clipboard) { [weak self] result in
+            guard let self = self, self.keyboardVisible else { return }
+            if result == .captured || result == .imported {
+                if self.panel == .history { self.applyHistorySnapshot() }
+            } else if result == .storageFailed {
+                self.showFailure(self.store.lastError ?? result.failureMessage ?? "History storage unavailable.")
+            }
+        }
     }
 
     private func pasteText() {
+        noteKeyInteraction()
         wordTracker.reset()
-        // A voice transcript explicitly sent from the app is the current typed
-        // pasteboard item. The mic always starts recording; only Paste imports it.
         if hasFullAccess, VoiceTransfer.hasPending {
             guard let transcript = VoiceTransfer.take() else {
                 showFailure("Voice transcript expired or unavailable. Record again.")
-                updateActions()
+                updateClipboardButtons(force: true)
                 return
             }
             type(transcript)
             UIDevice.current.playInputClick()
             feedback.selectionChanged()
-            updateActions()
+            updateClipboardButtons(force: true)
             return
         }
-        let result = engine.paste(access: hasFullAccess, clipboard: clipboard) { [weak self] text in
-            self?.textDocumentProxy.insertText(text)
-        }
-        if result == .pasted || result == .pastedNotSaved {
+        engine.pasteAsync(access: hasFullAccess, clipboard: clipboard, insert: { [weak self] text in
+            guard let self = self else { return }
+            // Paste the exact explicit clipboard snapshot now, independent of DB persistence.
+            self.textDocumentProxy.insertText(text)
             UIDevice.current.playInputClick()
-            feedback.selectionChanged()
-        }
-        if let failure = result.failureMessage { showFailure(failure) }
-        refreshHistory()
-        refreshSuggestions()
+            self.feedback.selectionChanged()
+            self.queueSuggestionRefresh()
+        }, completion: { [weak self] result in
+            guard let self = self, self.keyboardVisible else { return }
+            if let failure = result.failureMessage { self.showFailure(result == .pastedNotSaved ? (self.store.lastError ?? failure) : failure) }
+            if self.panel == .history { self.applyHistorySnapshot() }
+            self.queueToolbarRefresh()
+        })
     }
 
     private func copyText() {
-        let result = engine.copy(access: hasFullAccess,
-                                 selection: hasFullAccess ? textDocumentProxy.selectedText : nil,
-                                 clipboard: clipboard)
-        if result == .copied || result == .copiedNotSaved {
-            UIDevice.current.playInputClick()
-            feedback.selectionChanged()
+        noteKeyInteraction()
+        let selection = hasFullAccess ? textDocumentProxy.selectedText : nil
+        engine.copyAsync(access: hasFullAccess, selection: selection, clipboard: clipboard) { [weak self] result in
+            guard let self = self, self.keyboardVisible else { return }
+            if result == .copied || result == .copiedNotSaved {
+                UIDevice.current.playInputClick()
+                self.feedback.selectionChanged()
+            }
+            if let failure = result.failureMessage { self.showFailure(failure) }
+            if self.panel == .history { self.applyHistorySnapshot() }
+            self.updateClipboardButtons(force: true)
         }
-        if let failure = result.failureMessage { showFailure(failure) }
-        refreshHistory()
     }
 
     private func showFailure(_ message: String) {
@@ -670,28 +849,121 @@ final class KeyboardViewController: UIInputViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.8, execute: work)
     }
 
+    private func configureHistoryPaging() {
+        historyPageBar.axis = .horizontal
+        historyPageBar.distribution = .fillEqually
+        historyPageBar.spacing = 4
+        let buttons: [(UIButton,String,Int)] = [(historyNewest,"Newest",0),(historyNewer,"‹ Newer",-1),(historyOlder,"Older ›",1)]
+        for (button,title,dir) in buttons {
+            button.setTitle(title, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+            button.backgroundColor = .tertiarySystemFill
+            button.layer.cornerRadius = 7
+            button.addAction(UIAction { [weak self] _ in self?.changeHistoryPage(dir) }, for: .touchUpInside)
+            historyPageBar.addArrangedSubview(button)
+        }
+        let h = historyPageBar.heightAnchor.constraint(equalToConstant: 28)
+        h.priority = UILayoutPriority(999)
+        h.isActive = true
+        historyPageBar.isHidden = true
+        historyStatus.numberOfLines = 2
+        historyStatus.font = .systemFont(ofSize: 12)
+        historyStatus.textColor = .secondaryLabel
+        historyStatus.textAlignment = .center
+        historyStatus.isHidden = true
+        historyRecoveryButton.setTitle("Recover history…", for: .normal)
+        historyRecoveryButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+        historyRecoveryButton.isHidden = true
+        historyRecoveryButton.addAction(UIAction { [weak self] _ in
+            guard let self = self, self.store.canRecover else { return }
+            if !self.recoveryArmed {
+                self.recoveryArmed = true
+                self.historyRecoveryButton.setTitle("Confirm: archive damaged file and recover", for: .normal)
+                return
+            }
+            self.recoveryArmed = false
+            self.historyRecoveryButton.isEnabled = false
+            self.store.recoverCorruptDatabaseAsync { [weak self] ok in
+                guard let self = self else { return }
+                self.historyRecoveryButton.isEnabled = true
+                self.historyRecoveryButton.setTitle("Recover history…", for: .normal)
+                if !ok { self.showFailure(self.store.lastError ?? "Recovery failed. Original retained.") }
+                self.refreshHistory(force: true)
+            }
+        }, for: .touchUpInside)
+    }
+
+    private func changeHistoryPage(_ direction: Int) {
+        guard panel == .history, !historyPagingInFlight, !historyTapInFlight else { return }
+        historyPagingInFlight = true
+        updateHistoryPagingControls()
+        let finish: (Bool) -> Void = { [weak self] ok in
+            guard let self = self else { return }
+            self.historyPagingInFlight = false
+            guard self.panel == .history, self.keyboardVisible else { return }
+            if !ok { self.showFailure(self.store.lastError ?? "Could not open history page.") }
+            self.pendingRowTap = nil
+            self.applyHistorySnapshot(force: true)
+            if !self.presentation.rows.isEmpty { self.table.setContentOffset(.zero, animated: false) }
+        }
+        if direction == 0 { store.showNewestAsync(finish) }
+        else if direction < 0 { store.showNewerAsync(finish) }
+        else { store.showOlderAsync(finish) }
+    }
+
+    private func updateHistoryPagingControls() {
+        historyPageBar.isHidden = !(store.hasOlder || store.hasNewer)
+        historyNewest.isEnabled = store.hasNewer && !historyPagingInFlight
+        historyNewer.isEnabled = store.hasNewer && !historyPagingInFlight
+        historyOlder.isEnabled = store.hasOlder && !historyPagingInFlight
+        historyStatus.text = store.lastError ?? store.recoveryNotice
+        historyStatus.isHidden = historyStatus.text == nil
+        historyRecoveryButton.isHidden = !store.canRecover
+    }
+
     private func refreshHistory(force: Bool = false) {
-        _ = store.reload()
-        selected.formIntersection(Set(store.items.map(\.id)))
-        // Keep a consistent immutable snapshot until a drag/tap has finished.
-        // A recopy that keeps the same row count still changes the snapshot.
-        if force || (!table.isTracking && !table.isDragging && !table.isDecelerating && pendingRowTap == nil) {
+        guard panel == .history, !historyRefreshInFlight, !historyPagingInFlight else { return }
+        historyRefreshInFlight = true
+        store.reloadAsync { [weak self] _ in
+            guard let self = self else { return }
+            self.historyRefreshInFlight = false
+            guard self.keyboardVisible, self.panel == .history else { return }
+            self.applyHistorySnapshot(force: force)
+        }
+    }
+
+    private func applyHistorySnapshot(force: Bool = false) {
+        guard panel == .history else { return }
+        // Never reassign the visible row under a finger or discard selections on
+        // another page. Only the actual saved UUID is used for paste/deletion.
+        if force || (!table.isTracking && !table.isDragging && !table.isDecelerating && pendingRowTap == nil && !historyTapInFlight) {
             if presentation.update(store.items) || force { table.reloadData() }
         }
         empty.isHidden = !presentation.rows.isEmpty
         empty.text = !hasFullAccess ? "Enable Full Access to save copied text" :
-            (store.lastError == nil ? "Copy text to start your history" : "History is temporarily unavailable")
+            (store.lastError == nil ? "Copy text to start your history" : "History temporarily unavailable")
+        updateHistoryPagingControls()
         updateActions()
     }
 
     private func show(_ newPanel: Panel) {
         if panel == .voice && newPanel != .voice { stopVoice() }
+        activeSpaceButton?.cancelInput()
+        activeSpaceButton = nil
         stopDeleting()
         hidePreview()
         pendingRowTap = nil
+        historyTapToken = UUID()
+        historyTapInFlight = false
         letterKeys.removeAll()
         shiftKeyButton = nil
-        if newPanel != .emoji { emojiSearching = false; emojiQuery = "" }
+        displayedShiftGlyph = nil
+        emojiSearchGeneration &+= 1
+        emojiCollection = nil
+        emojiResults = []
+        if newPanel != .emoji { emojiSearching = false; emojiQuery = ""; emojiPageOffset = 0 }
+        recoveryArmed = false
+        historyRecoveryButton.setTitle("Recover history…", for: .normal)
         if newPanel != .history { selecting = false; selected.removeAll() }
         panel = newPanel
         bodyStack.arrangedSubviews.forEach { bodyStack.removeArrangedSubview($0); $0.removeFromSuperview() }
@@ -701,7 +973,10 @@ final class KeyboardViewController: UIInputViewController {
         case .voice: buildVoice()
         case .wordSettings: buildWordSettings()
         case .history:
+            bodyStack.addArrangedSubview(historyStatus)
+            bodyStack.addArrangedSubview(historyRecoveryButton)
             bodyStack.addArrangedSubview(table)
+            bodyStack.addArrangedSubview(historyPageBar)
             bodyStack.addArrangedSubview(bottomRow(history: true))
             refreshHistory(force: true)
         }
@@ -729,14 +1004,12 @@ final class KeyboardViewController: UIInputViewController {
         b.setTitleColor(.label, for: .normal)
         b.backgroundColor = special ? .tertiarySystemFill : .systemBackground
         b.layer.cornerRadius = 6
-        b.layer.shadowColor = UIColor.black.cgColor
-        b.layer.shadowOpacity = 0.10
-        b.layer.shadowOffset = CGSize(width: 0, height: 1)
-        b.layer.shadowRadius = 0
+        // Flat key faces do not allocate an offscreen shadow surface per key.
         let normalColor = b.backgroundColor
         let pop = !special && icon == nil && title.count == 1
         b.addAction(UIAction { [weak self, weak b] _ in
             guard let self = self, let b = b else { return }
+            self.noteKeyInteraction()
             UIDevice.current.playInputClick()
             self.feedback.selectionChanged()
             b.backgroundColor = .systemGray3
@@ -744,11 +1017,13 @@ final class KeyboardViewController: UIInputViewController {
         }, for: .touchDown)
         b.addAction(UIAction { [weak self, weak b] _ in
             // Deliver the text before doing visual cleanup.
+            self?.noteKeyInteraction()
             action()
             self?.hidePreview()
             b?.backgroundColor = normalColor
         }, for: .touchUpInside)
         b.addAction(UIAction { [weak self, weak b] _ in
+            self?.noteKeyInteraction()
             self?.hidePreview()
             b?.backgroundColor = normalColor
         }, for: [.touchCancel, .touchUpOutside, .touchDragExit])
@@ -767,10 +1042,7 @@ final class KeyboardViewController: UIInputViewController {
             label.textColor = .label
             label.backgroundColor = .systemBackground
             label.layer.cornerRadius = 9
-            label.layer.shadowColor = UIColor.black.cgColor
-            label.layer.shadowOpacity = 0.22
-            label.layer.shadowRadius = 5
-            label.layer.shadowOffset = CGSize(width: 0, height: 2)
+            // Reuse a single non-interactive, flat pop-over.
             label.layer.borderWidth = 0.5
             label.layer.borderColor = UIColor.separator.cgColor
             label.layer.masksToBounds = false
@@ -780,9 +1052,11 @@ final class KeyboardViewController: UIInputViewController {
             preview = label
         }
         label.text = text
-        let width = max(48, rect.width + 13)
-        label.frame = CGRect(x: max(2, min(rect.midX - width / 2, view.bounds.width - width - 2)),
-                             y: max(1, rect.minY - 60), width: width, height: 61)
+        let width = min(max(44, rect.width + 13), max(1, view.bounds.width - 4))
+        let height = min(56, max(1, view.bounds.height - 2))
+        let x = max(2, min(rect.midX - width / 2, view.bounds.width - width - 2))
+        let y = max(1, min(rect.minY - height + 5, view.bounds.height - height - 1))
+        label.frame = CGRect(x: x, y: y, width: width, height: height)
         view.bringSubviewToFront(label)
         label.isHidden = false
     }
@@ -802,18 +1076,20 @@ final class KeyboardViewController: UIInputViewController {
         return stack
     }
 
+    private func capMode(_ trait: UITextAutocapitalizationType?) -> KeyboardTypingRules.Capitalization {
+        switch trait ?? .sentences {
+        case .allCharacters: return .all
+        case .words: return .words
+        case .sentences: return .sentences
+        default: return .none
+        }
+    }
+
     private func applyAutoCapitalization() {
         guard !symbols, !capsLock else { return }
-        let before = textDocumentProxy.documentContextBeforeInput ?? ""
-        switch textDocumentProxy.autocapitalizationType ?? .sentences {
-        case .allCharacters: shift = true
-        case .words: shift = before.isEmpty || before.last?.isWhitespace == true
-        case .sentences:
-            let trimmed = before.trimmingCharacters(in: .whitespaces)
-            shift = trimmed.isEmpty || trimmed.last == "\n" ||
-                (before.last?.isWhitespace == true && (trimmed.last == "." || trimmed.last == "?" || trimmed.last == "!"))
-        default: shift = false
-        }
+        let proxy = textDocumentProxy
+        shift = KeyboardTypingRules.shouldShift(before: proxy.documentContextBeforeInput ?? "",
+            mode: capMode(proxy.autocapitalizationType))
     }
 
     private var learningRankingRefreshQueued = false
@@ -831,22 +1107,30 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func type(_ text: String, learn: Bool = false) {
-        // Normal letter taps do not pre-read host document context. The transient
-        // token is verified at a boundary and against coalesced context updates.
+        noteKeyInteraction()
         let proxy = textDocumentProxy
+        let mode = capMode(proxy.autocapitalizationType)
+        var cachedContext: (before: String?, selection: String?)?
+        func context() -> (before: String?, selection: String?) {
+            if let cachedContext = cachedContext { return cachedContext }
+            let snapshot = (before: proxy.documentContextBeforeInput, selection: proxy.selectedText)
+            cachedContext = snapshot
+            return snapshot
+        }
         var learnedCandidate: String?
         if learn && learnedWords.enabled && panel == .keys && !symbols {
             if text.count == 1, text.first?.isLetter == true {
                 wordTracker.appendOwnLetter(text)
             } else {
-                learnedCandidate = wordTracker.finishBeforeBoundary(text, before: proxy.documentContextBeforeInput,
-                    after: proxy.documentContextAfterInput, selection: proxy.selectedText,
+                let snapshot = context()
+                learnedCandidate = wordTracker.finishBeforeBoundary(text, before: snapshot.before,
+                    after: proxy.documentContextAfterInput, selection: snapshot.selection,
                     documentID: proxy.documentIdentifier, eligible: allowsSuggestions)
             }
         } else { wordTracker.reset() }
-        let edit = KeyboardTypingRules.edit(for: text, sentenceCapitalization: text == " " && proxy.autocapitalizationType == .sentences) {
-            (proxy.documentContextBeforeInput, proxy.selectedText)
-        }
+        // The word-boundary verification and double-space shortcut share one
+        // snapshot. Plain letter taps never need a pre-insertion context read.
+        let edit = KeyboardTypingRules.edit(for: text, sentenceCapitalization: text == " " && mode == .sentences, context: context)
         switch edit {
         case .insert(let exactText): proxy.insertText(exactText)
         case .replacePreviousSpaceWithPeriod:
@@ -856,8 +1140,11 @@ final class KeyboardViewController: UIInputViewController {
         if let word = learnedCandidate, learnedWords.record(word) { queueLearningRankingRefresh() }
         if panel == .keys && !symbols && !capsLock {
             let oldShift = shift
-            if let next = KeyboardTypingRules.shiftAfterSingleLetter(text, allCharacters: proxy.autocapitalizationType == .allCharacters) {
+            if let next = KeyboardTypingRules.shiftAfterSingleLetter(text, allCharacters: mode == .all) {
                 shift = next
+            } else if let cached = cachedContext,
+                      let inferred = KeyboardTypingRules.inferredBefore(after: edit, before: cached.before, selected: cached.selection) {
+                shift = KeyboardTypingRules.shouldShift(before: inferred, mode: mode)
             } else {
                 applyAutoCapitalization()
             }
@@ -866,39 +1153,61 @@ final class KeyboardViewController: UIInputViewController {
         queueSuggestionRefresh()
     }
 
+    private var keyLayoutMode: Int { symbols ? (moreSymbols ? 2 : 1) : 0 }
+
     private func buildKeys() {
+        let mode = keyLayoutMode
+        let needsGlobe = needsInputModeSwitchKey
+        if let cached = keyLayouts[mode], cached.needsGlobe == needsGlobe {
+            bodyStack.addArrangedSubview(cached.view)
+            letterKeys = cached.letters
+            shiftKeyButton = cached.shift
+            activeSpaceButton = cached.space
+            refreshLetterKeys()
+            return
+        }
         let first = symbols ? (moreSymbols ? "[]{}#%^*+=" : "1234567890") : "qwertyuiop"
         let second = symbols ? (moreSymbols ? "_\\|~<>€£¥" : "-/:;()$&@") : "asdfghjkl"
         let third = symbols ? (moreSymbols ? ".,?!'\u{0022}:" : ".,?!'\u{0022}") : "zxcvbnm"
         let make: (Character) -> UIButton = { [weak self] c in
             guard let self = self else { return UIButton() }
             let button = self.key(self.displayCharacter(c)) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.panel == .keys, self.keyLayoutMode == mode else { return }
+                self.stopDeleting()
                 self.type(self.displayCharacter(c), learn: true)
             }
-            if !self.symbols { self.letterKeys.append((button, c)) }
+            if mode == 0 { self.letterKeys.append((button, c)) }
             return button
         }
-        bodyStack.addArrangedSubview(row(first.map(make)))
+        // Retain each tiny, lightweight key layout so swapping panels never
+        // creates an entire QWERTY keyboard or dozens of closures again.
+        let layout = UIStackView()
+        layout.axis = .vertical
+        layout.spacing = 3
+        layout.distribution = .fillEqually
+        layout.addArrangedSubview(row(first.map(make)))
         let middle = row(second.map(make))
         let padded = UIStackView(arrangedSubviews: [UIView(), middle, UIView()])
         padded.axis = .horizontal
         padded.arrangedSubviews.first?.widthAnchor.constraint(equalToConstant: 12).isActive = true
         padded.arrangedSubviews.last?.widthAnchor.constraint(equalToConstant: 12).isActive = true
-        bodyStack.addArrangedSubview(padded)
+        layout.addArrangedSubview(padded)
         let shiftKey = key(symbols ? (moreSymbols ? "123" : "#+=") : "Shift",
                            icon: symbols ? nil : (capsLock ? "capslock.fill" : shift ? "shift.fill" : "shift"),
                            special: true) { [weak self] in self?.toggleShift() }
         shiftKeyButton = shiftKey
-        let thirdRow = row([shiftKey] + third.map(make) + [backspace()], equal: true)
-        bodyStack.addArrangedSubview(thirdRow)
-        let bottom = bottomRow(history: false)
-        bodyStack.addArrangedSubview(bottom)
-        if let firstRow = bodyStack.arrangedSubviews.first {
-            for sibling in bodyStack.arrangedSubviews.dropFirst() {
-                sibling.heightAnchor.constraint(equalTo: firstRow.heightAnchor).isActive = true
-            }
+        let letters = third.map(make)
+        let del = backspace()
+        let thirdRow = row([shiftKey] + letters + [del], equal: false)
+        if let sample = letters.first {
+            for letter in letters.dropFirst() { letter.widthAnchor.constraint(equalTo: sample.widthAnchor).isActive = true }
+            shiftKey.widthAnchor.constraint(equalTo: sample.widthAnchor, multiplier: 1.65).isActive = true
+            del.widthAnchor.constraint(equalTo: sample.widthAnchor, multiplier: 1.65).isActive = true
         }
+        layout.addArrangedSubview(thirdRow)
+        layout.addArrangedSubview(bottomRow(history: false))
+        bodyStack.addArrangedSubview(layout)
+        keyLayouts[mode] = CachedKeyLayout(view: layout, letters: letterKeys, shift: shiftKey, space: activeSpaceButton, needsGlobe: needsGlobe)
     }
 
     private func displayCharacter(_ c: Character) -> String {
@@ -915,7 +1224,11 @@ final class KeyboardViewController: UIInputViewController {
                     button.setTitle(title, for: .normal)
                 }
             }
-            shiftKeyButton?.setImage(UIImage(systemName: capsLock ? "capslock.fill" : shift ? "shift.fill" : "shift"), for: .normal)
+            let glyph = capsLock ? "capslock.fill" : shift ? "shift.fill" : "shift"
+            if displayedShiftGlyph != glyph {
+                displayedShiftGlyph = glyph
+                shiftKeyButton?.setImage(shiftGlyphs[glyph] ?? nil, for: .normal)
+            }
         }
     }
 
@@ -975,16 +1288,65 @@ final class KeyboardViewController: UIInputViewController {
             height.isActive = true
             buildSearchKeys()
         } else {
+            let back = key("‹ Prev", special: true) { [weak self] in
+                guard let self = self else { return }; self.emojiPageOffset = max(0, self.emojiPageOffset - self.emojiPageSize); self.refreshEmojiResults()
+            }
+            let next = key("Next ›", special: true) { [weak self] in
+                guard let self = self, let catalog = self.emojiCatalog, self.emojiPageOffset + self.emojiPageSize < catalog.entries.count else { return }
+                self.emojiPageOffset += self.emojiPageSize; self.refreshEmojiResults()
+            }
+            let label = UILabel(); label.font = .systemFont(ofSize: 12); label.textAlignment = .center; label.textColor = .secondaryLabel
+            emojiPageBack = back; emojiPageNext = next; emojiPageLabel = label
+            back.widthAnchor.constraint(equalToConstant: 65).isActive = true
+            next.widthAnchor.constraint(equalToConstant: 65).isActive = true
+            bodyStack.addArrangedSubview(row([back,label,next], height: 25, equal: false))
             bodyStack.addArrangedSubview(bottomRow(history: true))
         }
         refreshEmojiResults()
     }
 
     private func refreshEmojiResults() {
-        emojiResults = emojiCatalog.search(emojiQuery, aliases: emojiAliases.values)
+        guard panel == .emoji, let grid = emojiCollection else { return }
+        emojiSearchGeneration &+= 1
+        let generation = emojiSearchGeneration
         emojiSearchButton?.setTitle("  " + (emojiQuery.isEmpty ? "Search emoji" : emojiQuery), for: .normal)
-        emojiCollection?.reloadData()
-        if !emojiResults.isEmpty { emojiCollection?.setContentOffset(.zero, animated: false) }
+        guard let catalog = emojiCatalog else {
+            emojiPageLabel?.text = "Loading emojis…"
+            emojiPageBack?.isEnabled = false; emojiPageNext?.isEnabled = false
+            guard !emojiCatalogLoading else { return }
+            emojiCatalogLoading = true
+            emojiSearchQueue.async { [weak self] in
+                let catalog = EmojiCatalog()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.emojiCatalogLoading = false
+                    guard self.panel == .emoji, self.keyboardVisible else { return }
+                    self.emojiCatalog = catalog
+                    self.refreshEmojiResults()
+                }
+            }
+            return
+        }
+        let query = emojiQuery
+        let aliases = emojiAliases.values
+        let blank = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let offset = blank && !emojiSearching ? min(emojiPageOffset, max(0, catalog.entries.count-1)) : 0
+        let size = emojiPageSize
+        emojiPageBack?.isEnabled = blank && offset > 0
+        emojiPageNext?.isEnabled = blank && offset + size < catalog.entries.count
+        emojiPageLabel?.text = blank ? "\(min(offset+1,catalog.entries.count))–\(min(offset+size,catalog.entries.count))" : "Search results"
+        emojiSearchQueue.async { [weak self, weak grid] in
+            let results = blank ? catalog.browsePage(offset: offset, limit: size) : catalog.search(query, aliases: aliases, limit: size)
+            DispatchQueue.main.async { [weak self, weak grid] in
+                guard let self = self, let grid = grid, self.emojiCollection === grid,
+                      self.panel == .emoji, self.emojiSearchGeneration == generation else { return }
+                if self.emojiResults != results {
+                    self.emojiResults = results
+                    grid.reloadData()
+                    if !results.isEmpty { grid.setContentOffset(.zero, animated: false) }
+                }
+            }
+        }
     }
 
     private func buildSearchKeys() {
@@ -1035,13 +1397,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         emoji.widthAnchor.constraint(equalToConstant: 39).isActive = true
         keys.append(emoji)
-        let space = key("ClipHistory") { [weak self] in self?.type(" ", learn: true) }
-        space.accessibilityLabel = "Space"
-        space.accessibilityHint = "Hold and drag to move the cursor"
-        let drag = UILongPressGestureRecognizer(target: self, action: #selector(moveCursor(_:)))
-        drag.minimumPressDuration = 0.20
-        drag.allowableMovement = 14
-        space.addGestureRecognizer(drag)
+        let space = makeSpaceKey()
+        activeSpaceButton = space
         keys.append(space)
         let enter = key("Return", icon: "return", special: true) { [weak self] in self?.type("\n", learn: true) }
         enter.widthAnchor.constraint(equalToConstant: 52).isActive = true
@@ -1054,31 +1411,45 @@ final class KeyboardViewController: UIInputViewController {
         return row(keys, height: history ? 42 : nil, equal: false)
     }
 
-    @objc private func moveCursor(_ gesture: UILongPressGestureRecognizer) {
-        guard let v = gesture.view else { return }
-        let x = gesture.location(in: view).x
-        switch gesture.state {
-        case .began:
-            wordTracker.reset()
-            dragX = x
-            hidePreview()
-            v.backgroundColor = .systemGray3
-            (v as? UIButton)?.setTitle(" ", for: .normal)
-            feedback.selectionChanged()
-        case .changed:
-            let steps = Int((x - dragX) / 6)
-            if steps != 0 {
-                textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
-                dragX += CGFloat(steps) * 6
-                feedback.selectionChanged()
-                queueSuggestionRefresh()
-            }
-        case .ended, .cancelled, .failed:
-            v.backgroundColor = .systemBackground
-            (v as? UIButton)?.setTitle("ClipHistory", for: .normal)
-            refreshSuggestions()
-        default: break
+    private func makeSpaceKey() -> SpaceKeyButton {
+        let b = SpaceKeyButton(type: .custom)
+        b.setTitle("ClipHistory", for: .normal)
+        b.setTitleColor(.label, for: .normal)
+        b.titleLabel?.font = .systemFont(ofSize: 14)
+        b.titleLabel?.adjustsFontSizeToFitWidth = true
+        b.backgroundColor = .systemBackground
+        b.layer.cornerRadius = 6
+        b.isAccessibilityElement = true
+        b.accessibilityLabel = "Space"
+        b.accessibilityHint = "Hold and drag to move the cursor; holding without dragging types a space."
+        b.accessibilityTraits = [.button]
+        b.onStart = { [weak self, weak b] in
+            guard let self = self else { return }
+            self.noteKeyInteraction()
+            UIDevice.current.playInputClick()
+            self.feedback.selectionChanged()
+            b?.backgroundColor = .systemGray3
         }
+        b.onCursor = { [weak self, weak b] offset in
+            guard let self = self else { return }
+            self.noteKeyInteraction()
+            self.wordTracker.reset()
+            b?.setTitle(" ", for: .normal)
+            self.textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+            self.feedback.selectionChanged()
+            self.queueSuggestionRefresh()
+        }
+        b.onFinish = { [weak self, weak b] in
+            self?.noteKeyInteraction()
+            b?.backgroundColor = .systemBackground
+            b?.setTitle("ClipHistory", for: .normal)
+        }
+        b.onSpace = { [weak self] in
+            guard let self = self else { return }
+            self.stopDeleting()
+            self.type(" ", learn: true)
+        }
+        return b
     }
 
     private func backspace() -> UIButton {
@@ -1092,6 +1463,7 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func holdDelete(_ gesture: UILongPressGestureRecognizer) {
         if gesture.state == .began {
             stopDeleting()
+            repeatingDelete = true
             deleteCharacter()
             let t = Timer(timeInterval: 0.085, repeats: true) { [weak self] _ in self?.deleteCharacter() }
             RunLoop.main.add(t, forMode: .common)
@@ -1102,8 +1474,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func deleteCharacter() {
+        noteKeyInteraction()
         wordTracker.reset()
         textDocumentProxy.deleteBackward()
+        if repeatingDelete { return } // update labels/suggestions once after the repeat gesture
         if panel == .keys && !symbols && !capsLock {
             let oldShift = shift
             applyAutoCapitalization()
@@ -1112,18 +1486,39 @@ final class KeyboardViewController: UIInputViewController {
         queueSuggestionRefresh()
     }
 
-    private func stopDeleting() { deleteTimer?.invalidate(); deleteTimer = nil }
+    private func stopDeleting() {
+        deleteTimer?.invalidate(); deleteTimer = nil
+        let wasRepeating = repeatingDelete
+        repeatingDelete = false
+        if wasRepeating && keyboardVisible && panel == .keys && !symbols && !capsLock {
+            let old = shift
+            applyAutoCapitalization()
+            if old != shift { refreshLetterKeys() }
+        }
+        if wasRepeating { queueSuggestionRefresh() }
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        // Preserve only the active key layout; others can be rebuilt on demand.
+        if panel == .keys, let active = keyLayouts[keyLayoutMode] {
+            keyLayouts = [keyLayoutMode: active]
+        } else { keyLayouts.removeAll() }
+        if panel != .emoji { emojiCatalog = nil; emojiResults.removeAll(keepingCapacity: false) }
+    }
 
     private func toggleSelection() {
         if selecting && !selected.isEmpty {
-            guard store.remove(ids: selected) else {
-                showFailure(ClipboardOutcome.storageFailed.failureMessage ?? "Could not delete clips.")
-                return
+            let ids = selected
+            store.removeAsync(ids: ids) { [weak self] ok in
+                guard let self = self else { return }
+                if ok {
+                    self.selected.subtract(ids)
+                    if self.selected.isEmpty { self.selecting = false }
+                } else { self.showFailure(self.store.lastError ?? "Could not delete clips.") }
+                if self.panel == .history { self.applyHistorySnapshot(force: true) }
             }
-            selected.removeAll()
-            selecting = false
-        } else { selecting.toggle(); selected.removeAll() }
-        refreshHistory(force: true)
+        } else { selecting.toggle(); selected.removeAll(); applyHistorySnapshot(force: true) }
     }
 }
 
@@ -1149,7 +1544,8 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
         cell.contentConfiguration = content
         cell.backgroundColor = .clear
         cell.accessoryType = selecting && selected.contains(item.id) ? .checkmark : .none
-        cell.accessibilityHint = selecting ? "Select for deletion" : "Insert full text at cursor"
+        cell.accessibilityHint = selecting ? "Select for deletion" :
+            ((item.contentBytes ?? 0) > HistoryStore.maxClipBytes ? "Saved clip too large to paste safely" : "Insert exact full text at cursor")
         return cell
     }
 
@@ -1173,13 +1569,16 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
         let id = item.id
         let action = UIContextualAction(style: .destructive, title: "Delete") { [weak self] _, _, complete in
             guard let self = self else { complete(false); return }
-            guard self.store.remove(ids: [id]) else {
-                complete(false); self.showFailure(ClipboardOutcome.storageFailed.failureMessage ?? "Could not delete clip."); return
+            self.store.removeAsync(ids: [id]) { [weak self] ok in
+                complete(ok)
+                guard let self = self else { return }
+                if ok { self.selected.remove(id); self.pendingRowTap = nil }
+                else { self.showFailure(self.store.lastError ?? "Could not delete clip.") }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.panel == .history else { return }
+                    self.applyHistorySnapshot(force: true)
+                }
             }
-            self.selected.remove(id)
-            self.pendingRowTap = nil
-            complete(true)
-            DispatchQueue.main.async { [weak self] in self?.refreshHistory(force: true) }
         }
         action.image = UIImage(systemName: "trash")
         let config = UISwipeActionsConfiguration(actions: [action])
@@ -1191,23 +1590,45 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
         let displayed = pendingRowTap ?? boundItem(at: indexPath, in: tableView)
         pendingRowTap = nil
         tableView.deselectRow(at: indexPath, animated: true)
-        guard let displayed = displayed, store.reload(),
-              let item = HistoryPresentation.resolve(displayed, in: store.items) else {
+        guard let displayed = displayed else {
             showFailure("Clip changed or was removed. Select it again.")
-            refreshHistory(force: true)
             return
         }
         if selecting {
-            if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
-            refreshHistory(force: true)
-        } else {
-            // Use the full exact string associated with the displayed cell, never
-            // the current positional index. No clipping or normalization.
-            textDocumentProxy.insertText(item.text)
+            if selected.contains(displayed.id) { selected.remove(displayed.id) } else { selected.insert(displayed.id) }
+            applyHistorySnapshot(force: true)
+            return
+        }
+        guard !historyTapInFlight else {
+            showFailure("Finishing the previous clip. Tap again.")
+            return
+        }
+        historyTapInFlight = true
+        historyTapToken = UUID()
+        let token = historyTapToken
+        let destination = currentVoiceDestination
+        let revision = documentRevision
+        // Resolve the full BLOB by its stable ID and digest off-main, never paste
+        // the visible preview or look up a changed positional index.
+        store.resolveAsync(displayed) { [weak self] item in
+            guard let self = self, self.historyTapToken == token else { return }
+            self.historyTapInFlight = false
+            guard self.keyboardVisible, self.panel == .history else { return }
+            guard let item = item else {
+                self.showFailure(self.store.lastError ?? "Clip changed or was removed. Select it again.")
+                self.refreshHistory(force: true)
+                return
+            }
+            guard self.currentVoiceDestination == destination && (destination.contextIsKnown || self.documentRevision == revision) else {
+                self.showFailure("Cursor changed. Tap the clip again.")
+                return
+            }
+            self.wordTracker.reset()
+            self.textDocumentProxy.insertText(item.text)
             UIDevice.current.playInputClick()
-            feedback.selectionChanged()
-            refreshHistory()
-            refreshSuggestions()
+            self.feedback.selectionChanged()
+            self.applyHistorySnapshot()
+            self.queueSuggestionRefresh()
         }
     }
 }
@@ -1238,9 +1659,12 @@ private final class EmojiKeyCell: UICollectionViewCell {
 }
 
 extension KeyboardViewController: UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
-    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { emojiResults.count }
+    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { collectionView === emojiCollection ? emojiResults.count : 0 }
     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "emoji", for: indexPath) as! EmojiKeyCell
+        guard collectionView === emojiCollection, emojiResults.indices.contains(indexPath.item) else {
+            cell.entry = nil; cell.label.text = nil; cell.accessibilityLabel = nil; return cell
+        }
         let entry = emojiResults[indexPath.item]
         cell.entry = entry
         cell.label.text = entry.emoji
@@ -1248,8 +1672,9 @@ extension KeyboardViewController: UICollectionViewDataSource, UICollectionViewDe
         return cell
     }
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        guard let cell = collectionView.cellForItem(at: indexPath) as? EmojiKeyCell,
-              let entry = cell.entry else { return }
+        guard collectionView === emojiCollection, emojiResults.indices.contains(indexPath.item),
+              let cell = collectionView.cellForItem(at: indexPath) as? EmojiKeyCell,
+              let entry = cell.entry, entry == emojiResults[indexPath.item] else { return }
         UIDevice.current.playInputClick()
         feedback.selectionChanged()
         textDocumentProxy.insertText(entry.emoji)

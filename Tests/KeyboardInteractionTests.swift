@@ -1,0 +1,36 @@
+import Foundation
+
+@main struct KeyboardInteractionTests {
+    static func main() {
+        var t = SpaceHoldTracker()
+        t.begin(time: 0, x: 100)
+        precondition(t.finish(time: 0.08, x: 100, inside: true) == .init(offset: 0, insertSpace: true))
+        t.begin(time: 0, x: 100)
+        precondition(t.finish(time: 0.24, x: 101, inside: true) == .init(offset: 0, insertSpace: true))
+        t.begin(time: 0, x: 100)
+        precondition(t.finish(time: 1.2, x: 100, inside: true) == .init(offset: 0, insertSpace: true), "hold alone still inserts exactly one space")
+        t.begin(time: 0, x: 100)
+        precondition(t.move(time: 0.15, x: 120) == 0)
+        precondition(t.move(time: 0.4, x: 112) == 2)
+        precondition(t.movingCursor)
+        precondition(t.move(time: 0.5, x: 119) == 1)
+        precondition(t.finish(time: 0.6, x: 119, inside: true) == .init(offset: 0, insertSpace: false))
+        t.begin(time: 0, x: 100)
+        precondition(t.finish(time: 0.4, x: 88, inside: false) == .init(offset: -2, insertSpace: false))
+        t.begin(time: 0, x: 100)
+        precondition(t.finish(time: 0.1, x: 200, inside: false) == .init(offset: 0, insertSpace: false))
+        t.begin(time: 0, x: 100); t.cancel()
+        precondition(t.finish(time: 1, x: 100, inside: true) == .init(offset: 0, insertSpace: false))
+        precondition(t.finish(time: 2, x: 100, inside: true) == .init(offset: 0, insertSpace: false))
+        precondition(!KeyboardIdlePolicy.mayRunMaintenance(now: 0.1, lastInput: 0, repeatingDelete: false, cursorDragging: false))
+        precondition(!KeyboardIdlePolicy.mayRunMaintenance(now: 10, lastInput: 0, repeatingDelete: true, cursorDragging: false))
+        precondition(!KeyboardIdlePolicy.mayRunMaintenance(now: 10, lastInput: 0, repeatingDelete: false, cursorDragging: true))
+        precondition(KeyboardIdlePolicy.mayRunMaintenance(now: 0.3, lastInput: 0, repeatingDelete: false, cursorDragging: false))
+        precondition(KeyboardTypingRules.inferredBefore(after: .insert(" "), before: "a.", selected: nil) == "a. ")
+        precondition(KeyboardTypingRules.inferredBefore(after: .replacePreviousSpaceWithPeriod, before: "hello ", selected: nil) == "hello. ")
+        precondition(KeyboardTypingRules.shouldShift(before: "hi. ", mode: .sentences))
+        precondition(!KeyboardTypingRules.shouldShift(before: "hi ", mode: .sentences))
+        precondition(KeyboardTypingRules.inferredBefore(after: .insert(" "), before: "hi", selected: "text") == nil)
+        print("PASS: stationary slow space taps, cursor-only drag, cancellation and typing-idle protection")
+    }
+}

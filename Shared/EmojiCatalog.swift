@@ -60,11 +60,16 @@ final class EmojiCatalog {
             return (entry, Self.normalize(entry.name), terms, variant)
         }
     }
+    func browsePage(offset: Int, limit: Int = 150) -> [EmojiEntry] {
+        let start = min(max(0, offset), entries.count)
+        let end = start + min(max(0, limit), entries.count-start)
+        return Array(entries[start..<end])
+    }
     func search(_ query: String, aliases: [String: String], limit: Int = 300) -> [EmojiEntry] {
         let normalized = Self.normalize(query)
         let tokens = normalized.split(separator: " ").map(String.init)
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return entries }
-        if tokens.isEmpty { return entries.filter { $0.emoji.contains(query) } }
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return browsePage(offset: 0, limit: limit) }
+        if tokens.isEmpty { return Array(entries.lazy.filter { $0.emoji.contains(query) }.prefix(max(0, limit))) }
         var results: [(Int, Int, EmojiEntry)] = []
         for (position, item) in index.enumerated() {
             let alias = Self.normalize(aliases[item.entry.emoji] ?? "")

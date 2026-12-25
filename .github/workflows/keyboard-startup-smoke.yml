@@ -1,0 +1,36 @@
+name: Actual iOS keyboard startup smoke
+on:
+  push:
+    branches: [keyboard-startup-smoke, keyboard-voice-suggestions-preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  system-keyboard:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash scripts/prepare-shruti-assets.sh
+      - name: Install and interact with actual keyboard extension
+        run: bash scripts/test-keyboard-ui.sh
+      - name: Summarize crash and UI evidence
+        if: always()
+        run: |
+          echo "=== XCTest markers ==="
+          grep -E 'CLIPHISTORY|Assertion|error:|Test Case' build/keyboard-ui/xcodebuild.log | tail -n 100 || true
+          echo "=== Extension logs ==="
+          grep -Ei 'crash|jetsam|terminated|exception|fault|signal|kill|memory|ClipHistory' build/keyboard-ui/extension-history.log | tail -n 100 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Actual-keyboard-simulator-evidence
+          path: |
+            build/keyboard-ui/KeyboardStartup.xcresult
+            build/keyboard-ui/*.log
+            build/keyboard-ui/*.ips
+            build/keyboard-ui/*.png
+            build/keyboard-ui/devices.json
+          if-no-files-found: warn
+          retention-days: 7

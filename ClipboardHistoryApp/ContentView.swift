@@ -31,6 +31,8 @@ struct ContentView: View {
     @State private var preferences = false
     @State private var showEmojiShortcuts = false
     @State private var confirmSend = false
+    @State private var confirmClear = false
+    @State private var batchPage = 0
     @State private var showVoice = false
     @State private var micPermission = ClipMicAccess.current
 
@@ -63,7 +65,7 @@ struct ContentView: View {
                 Section {
                     captureCard
                 } header: { Text("Floating clipboard") }
-                if monitor.isActive || (!monitor.items.isEmpty && !monitor.transferPrepared) {
+                if monitor.isActive || monitor.hasUnreadableSession || monitor.requiresBatchAction || (!monitor.items.isEmpty && !monitor.transferPrepared) {
                     Section { batch } header: { Text("Current session") }
                 } else if monitor.transferPrepared {
                     Section { transferred }
@@ -88,6 +90,10 @@ struct ContentView: View {
             } message: {
                 Text("Open the ClipHistory keyboard before copying anything else to import the prepared local transfer.")
             }
+            .confirmationDialog("Clear saved capture batch?", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("Clear saved batch", role: .destructive) { monitor.clearSession(); batchPage = 0 }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Only the floating capture batch is cleared, not your keyboard history.") }
             .onAppear {
                 monitor.setForeground(scenePhase == .active)
                 micPermission = ClipMicAccess.current
@@ -128,7 +134,7 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(monitor.isStarting ? "Starting…" : monitor.isActive ? "Capture active" : "Capture off")
+                    Text(monitor.isStarting ? "Starting…" : monitor.isActive ? (monitor.requiresBatchAction ? "Capture paused" : "Capture active") : "Capture off")
                         .font(.headline)
                     Text("Collect copied items while the floating window is on.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -164,7 +170,7 @@ struct ContentView: View {
                     .font(.subheadline).foregroundStyle(.secondary)
             } else {
                 VStack(spacing: 0) {
-                    ForEach(monitor.items) { clip in
+                    ForEach(Array(monitor.items.dropFirst(min(batchPage * 100, max(0, (monitor.items.count - 1) / 100 * 100))).prefix(100))) { clip in
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: clip.text.hasPrefix("http") ? "link" : "text.alignleft")
                                 .foregroundStyle(.secondary)
@@ -181,6 +187,15 @@ struct ContentView: View {
                         if clip.id != monitor.items.last?.id { Divider() }
                     }
                 }
+                if monitor.items.count > 100 {
+                    HStack {
+                        Button("Previous") { batchPage = max(0, batchPage - 1) }.disabled(batchPage == 0)
+                        Spacer()
+                        Text("Page \(min(batchPage, (monitor.items.count - 1) / 100) + 1)").font(.caption)
+                        Spacer()
+                        Button("Next") { batchPage = min(batchPage + 1, (monitor.items.count - 1) / 100) }.disabled(batchPage >= (monitor.items.count - 1) / 100)
+                    }.buttonStyle(.borderless)
+                }
                 Button {
                     if monitor.sharedHistory { monitor.exportToKeyboard() } else { confirmSend = true }
                 } label: {
@@ -190,6 +205,10 @@ struct ContentView: View {
                         .padding(.vertical, 5)
                 }
                 .buttonStyle(.borderedProminent)
+            }
+            if monitor.hasUnreadableSession { Button("Retry saved batch") { monitor.retrySessionRead() } }
+            if !monitor.items.isEmpty || monitor.hasUnreadableSession || monitor.requiresBatchAction {
+                Button("Clear saved batch", role: .destructive) { confirmClear = true }.font(.subheadline)
             }
         }
         .padding(.vertical, 4)
@@ -205,6 +224,7 @@ struct ContentView: View {
             if !monitor.sharedHistory {
                 Button("Send again") { confirmSend = true }
                     .font(.subheadline.weight(.medium))
+                Button("Clear saved batch", role: .destructive) { confirmClear = true }.font(.subheadline)
             }
         }
         .padding(.vertical, 4)
