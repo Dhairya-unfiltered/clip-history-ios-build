@@ -17,6 +17,7 @@ jobs:
           afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/voice.aiff /tmp/voice.wav
           python3 -c 'import wave; w=wave.open("/tmp/voice.wav","rb"); assert w.getframerate()==16000 and w.getnchannels()==1 and w.getsampwidth()==2; open("/tmp/voice.pcm","wb").write(w.readframes(w.getnframes()))'
           node Tests/VoiceWASMNodeTest.cjs /tmp/voice.pcm
+          node Tests/VoiceWASMPageTest.cjs /tmp/voice.pcm
       - uses: actions/upload-artifact@v4
         with:
           name: OfflineVoiceWASMAssets
