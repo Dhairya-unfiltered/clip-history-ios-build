@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify PasteReceiverView is not referenced anywhere else
         run: |
-          if git grep -n -F 'PasteReceiverView' -- ':!KeyboardExtension/PasteReceiverView.swift'; then
+          if git grep -n -F 'PasteReceiverView' -- ':!KeyboardExtension/PasteReceiverView.swift' ':!.github/workflows/floating-reliability-smoke.yml'; then
             echo 'PasteReceiverView still referenced'; exit 1
           else
             status=$?
