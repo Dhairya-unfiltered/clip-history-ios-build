@@ -112,7 +112,7 @@ struct ContentView: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Floating capture").font(.headline)
-                    Text(monitor.isActive ? "On" : "Off")
+                    Text(monitor.isStarting ? "Starting…" : monitor.isActive ? "On" : "Off")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -125,7 +125,7 @@ struct ContentView: View {
                         .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.bordered)
-                .disabled(!monitor.isPossible && !monitor.isActive)
+                .disabled(monitor.isStarting)
                 .accessibilityLabel(monitor.isActive ? "Stop floating capture" : "Start floating capture")
             }
             if let message = monitor.errorMessage {
