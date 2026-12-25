@@ -2,6 +2,29 @@ import SwiftUI
 import UIKit
 import AVFoundation
 
+private enum ClipMicAccess: Equatable {
+    case allowed, undecided, denied
+    static var current: Self {
+        if #available(iOS 17.0, *) {
+            let value = AVAudioApplication.shared.recordPermission
+            if value == .granted { return .allowed }
+            if value == .undetermined { return .undecided }
+            return .denied
+        }
+        let value = AVAudioSession.sharedInstance().recordPermission
+        if value == .granted { return .allowed }
+        if value == .undetermined { return .undecided }
+        return .denied
+    }
+    static func request(_ completion: @escaping () -> Void) {
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission { _ in DispatchQueue.main.async { completion() } }
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission { _ in DispatchQueue.main.async { completion() } }
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var monitor = CaptureMonitor()
     @Environment(\.scenePhase) private var scenePhase
@@ -9,8 +32,7 @@ struct ContentView: View {
     @State private var showEmojiShortcuts = false
     @State private var confirmSend = false
     @State private var showVoice = false
-    @State private var showDictionary = false
-    @State private var micPermission = AVCaptureDevice.authorizationStatus(for: .audio)
+    @State private var micPermission = ClipMicAccess.current
 
     var body: some View {
         NavigationStack {
@@ -21,12 +43,10 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(monitor.isActive || monitor.isStarting)
-                    if micPermission != .authorized {
+                    if micPermission != .allowed {
                         Button {
-                            if micPermission == .notDetermined {
-                                AVCaptureDevice.requestAccess(for: .audio) { _ in
-                                    DispatchQueue.main.async { micPermission = AVCaptureDevice.authorizationStatus(for: .audio) }
-                                }
+                            if micPermission == .undecided {
+                                ClipMicAccess.request { micPermission = ClipMicAccess.current }
                             } else if let url = URL(string: UIApplication.openSettingsURLString) {
                                 UIApplication.shared.open(url)
                             }
@@ -35,10 +55,6 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    Button { showDictionary = true } label: {
-                        toolRow("Personal dictionary", detail: "Add your own autocomplete words", icon: "text.book.closed")
-                    }
-                    .buttonStyle(.plain)
                     Button { showEmojiShortcuts = true } label: {
                         toolRow("Emoji shortcuts", detail: "Customize emoji search", icon: "face.smiling")
                     }
@@ -66,12 +82,6 @@ struct ContentView: View {
             }
             .sheet(isPresented: $preferences) { settings }
             .sheet(isPresented: $showVoice) { VoiceDictationView() }
-             .sheet(isPresented: $showDictionary) {
-                NavigationStack {
-                    WordDictionaryView()
-                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showDictionary = false } } }
-                }
-            }
             .alert("Send captured clips?", isPresented: $confirmSend) {
                 Button("Send") { monitor.exportToKeyboard() }
                 Button("Cancel", role: .cancel) {}
@@ -80,11 +90,11 @@ struct ContentView: View {
             }
             .onAppear {
                 monitor.setForeground(scenePhase == .active)
-                micPermission = AVCaptureDevice.authorizationStatus(for: .audio)
+                micPermission = ClipMicAccess.current
             }
             .onChange(of: scenePhase) { phase in
                 monitor.setForeground(phase == .active)
-                if phase == .active { micPermission = AVCaptureDevice.authorizationStatus(for: .audio) }
+                if phase == .active { micPermission = ClipMicAccess.current }
             }
         }
     }
@@ -212,7 +222,7 @@ struct ContentView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Predictive text") {
-                    Text("Tap a suggestion to complete a word. Words are never replaced automatically. Personal dictionary changes are imported explicitly by the keyboard.")
+                    Text("The keyboard learns frequently typed individual words on your phone. Tap Suggestions when its suggestion bar is empty to manage or clear learning. No manual dictionary or sync is required.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Privacy") {

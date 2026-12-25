@@ -33,6 +33,15 @@ struct VoiceTransferPacket: Codable {
 import UIKit
 
 enum VoiceTransfer {
+    /// The app creates a typed-only, local transfer. Do not replace the ordinary
+    /// Paste action if any ordinary text or URL is present.
+    static var hasPending: Bool {
+        let board = UIPasteboard.general
+        let handled = UserDefaults.standard.object(forKey: "cliphistory-last-voice-transfer-count") as? Int
+        return board.changeCount != handled && !board.hasStrings && !board.hasURLs &&
+            board.contains(pasteboardTypes: [VoiceTransferPacket.type])
+    }
+
     @discardableResult
     static func send(_ text: String) -> Bool {
         guard let data = VoiceTransferPacket.encode(text) else { return false }
@@ -61,6 +70,7 @@ enum VoiceTransfer {
         guard defaults.string(forKey: key) != packet.id.uuidString,
               board.changeCount == change else { return nil }
         defaults.set(packet.id.uuidString, forKey: key)
+        defaults.set(change, forKey: "cliphistory-last-voice-transfer-count")
         return text
     }
 }
