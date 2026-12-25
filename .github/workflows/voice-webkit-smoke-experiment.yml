@@ -1,0 +1,26 @@
+name: Local WebKit file voice smoke
+on:
+  push:
+    branches: [voice-wasm-experiment]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  webkit:
+    runs-on: macos-15
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: OfflineVoiceWASMAssets
+          path: VoiceWASMAssets
+          github-token: ${{ github.token }}
+          run-id: 51848960296
+      - name: Test actual packaged file page using macOS WKWebView
+        run: |
+          swiftc -parse-as-library Tests/VoiceWebKitSmoke.swift -framework WebKit -framework AppKit -o /tmp/voice-webkit
+          say -o /tmp/voice.aiff "Please send the blue report tomorrow."
+          afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/voice.aiff /tmp/voice.wav
+          python3 -c 'import wave; w=wave.open("/tmp/voice.wav","rb"); open("/tmp/voice.pcm","wb").write(w.readframes(w.getnframes()))'
+          /tmp/voice-webkit "$(pwd)/VoiceWASMAssets/index.html" /tmp/voice.pcm
