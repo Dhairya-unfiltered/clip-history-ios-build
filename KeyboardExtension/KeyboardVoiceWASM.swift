@@ -33,7 +33,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
     static var isBundled: Bool { pageURL != nil }
 
     private let maximumFrames: Int
-    init(maximumFrames: Int = 160000) {
+    init(maximumFrames: Int = 480000) {
         self.maximumFrames = max(5600, min(480000, maximumFrames))
         super.init()
     }
@@ -103,7 +103,7 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
             return
         }
         callback = completion
-        // Never place the model in native memory; only a bounded PCM buffer crosses (320KB keyboard, up to 960KB in app).
+        // Never place the model in native memory; only a bounded ≤960KB PCM buffer crosses.
         var bytes = Data(capacity: samples.count * 2)
         for frame in samples {
             let clipped = frame.isFinite ? min(32767, max(-32768, (frame * 32768).rounded())) : 0
@@ -245,7 +245,28 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
                 finish(result)
             }
         } else if type == "error" {
-            fail("Offline voice could not finish. Try again.")
+            // Only preserve known short human-facing messages from our signed local
+            // page. Never expose raw engine errors, audio, or arbitrary JS strings.
+            let allowed: Set<String> = [
+                "No clear speech detected.",
+                "No clear speech detected. Try again.",
+                "Could not confidently recognize the language. Try speaking again.",
+                "Speech was unclear or incomplete. Try speaking again.",
+                "Offline voice models could not load.",
+                "Offline voice failed.",
+                "Offline model asset missing.",
+                "Offline model asset invalid.",
+                "Offline model asset incomplete.",
+                "Offline language model not bundled.",
+                "Offline inference engine not bundled.",
+                "Not enough memory for offline voice.",
+                "Not enough memory to transcribe.",
+                "Offline speech model unavailable.",
+                "Offline voice fallback unavailable.",
+                "Please try a shorter recording."
+            ]
+            let value = event["text"] as? String ?? ""
+            fail(allowed.contains(value) ? value : "Offline voice failed. Tap Retry.")
         }
     }
 }
