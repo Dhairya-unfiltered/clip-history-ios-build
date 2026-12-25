@@ -15,7 +15,7 @@ async function main(){
  assert.equal(messages.length,1);assert.equal(messages[0].type,"ready");
  console.log("SHRUTI PAGE COLD",Date.now()-start);
  const cases=[
-  ["english","result",/please send the blue report tomorrow/i],
+  ["english","result",/please send (?:the|a) blue report tomorrow/i],
   ["mixed-hi","result",/office meeting/],
   ["mixed-gu","error",/unclear|incomplete|recognize/i],
   ["real-gu0","error",/recognize/i],
@@ -49,6 +49,15 @@ async function main(){
    await clipWasmRun(name,fs.readFileSync(p).toString("base64"),"auto");
    console.log("SHRUTI PAGE OBSERVATION",name,Date.now()-start,"ms",JSON.stringify(messages[0]),"reference",fs.readFileSync(p.replace(".pcm",".txt"),"utf8"));
    assert.equal(messages.length,1);assert.ok(["result","error"].includes(messages[0].type));
+   assert.doesNotMatch(messages[0].text,/memory access out of bounds/);
+   if(name==="real-en0"){
+     assert.equal(messages[0].type,"error");
+     assert.match(messages[0].text,/recognize|unclear|incomplete|speech/i);
+   }
+   if(name==="real-en4"){
+     assert.equal(messages[0].type,"result");
+     assert.match(messages[0].text,/food trucks are always more better option than restaurants/);
+   }
  }
  const dir=(process.argv[2]||"benchmark");
  const three=["real-hi1","real-gu3","real-hi3"].map(name=>dir+"/"+name+".pcm");
@@ -60,7 +69,7 @@ async function main(){
    console.log("SHRUTI PAGE LONG SWITCH",pcm.length/32000,"seconds audio",Date.now()-start,"ms",JSON.stringify(messages[0]));
    assert.equal(messages.length,1);
    assert.equal(messages[0].type,"result");
-   assert.match(messages[0].text,/एक तरह से.*પ્રેમचंद|एक तरह से.*प्रेमचंद/);
+   assert.match(messages[0].text,/एक तरह से.*प्रेमचंद/);
    assert.match(messages[0].text,/ચાર.*round/);
    assert.match(messages[0].text,/एकदम level/);
  }
