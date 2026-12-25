@@ -104,11 +104,21 @@ import UIKit
             return
         }
         if (full.value as? String) != "1" {
-            full.tap()
+            // iOS exposes the entire row as a labelled Switch, with a separate
+            // actual UISwitch at its trailing edge; tapping the row center
+            // hits the label and does nothing.
+            full.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+            let sheet = settings.buttons.matching(NSPredicate(format: "label == 'Allow' OR label == 'Allow Full Access'")).allElementsBoundByIndex
+                .first { $0.exists && $0.frame.midY > settings.frame.height*0.25 && $0.frame.midY < settings.frame.height*0.85 }
             let allow = settings.alerts.buttons["Allow"]
-            if allow.waitForExistence(timeout: 4) { allow.tap() }
+            let springboard = XCUIApplication(bundleIdentifier:"com.apple.springboard")
+            let systemAllow = springboard.alerts.buttons["Allow"]
+            if allow.waitForExistence(timeout:3) { allow.tap() }
+            else if systemAllow.waitForExistence(timeout:2) { systemAllow.tap() }
+            else if let sheet, sheet.label=="Allow" { sheet.tap() }
         }
-        XCTAssertEqual(full.value as? String, "1", settings.debugDescription)
+        let accessOn=NSPredicate { _,_ in (full.value as? String)=="1" }
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:accessOn,object:nil)],timeout:5),.completed,settings.debugDescription)
         screenshot("Full Access enabled")
         print("CLIPHISTORY Settings enabled with Full Access")
     }
