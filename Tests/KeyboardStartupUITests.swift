@@ -61,8 +61,17 @@ import UIKit
             XCTAssertTrue(general.waitForExistence(timeout: 12), settings.debugDescription)
             general.tap()
             let keyboard = settings.staticTexts["Keyboard"].firstMatch
-            for _ in 0..<6 where !keyboard.isHittable { settings.swipeUp() }
+            // An offscreen Settings row can report an invalid activation point.
+            // Check its frame before tapping rather than asking isHittable.
+            for _ in 0..<8 {
+                if keyboard.exists {
+                    let r=keyboard.frame
+                    if !r.isEmpty && r.midY>100 && r.midY<settings.frame.height-60 { break }
+                }
+                settings.swipeUp()
+            }
             XCTAssertTrue(keyboard.exists, settings.debugDescription)
+            screenshot("General keyboard row")
             keyboard.tap()
             let keyboards = settings.cells.containing(.staticText, identifier: "Keyboards").firstMatch
             XCTAssertTrue(keyboards.waitForExistence(timeout: 6), settings.debugDescription)
@@ -74,7 +83,13 @@ import UIKit
             XCTAssertTrue(add.waitForExistence(timeout: 6), settings.debugDescription)
             add.tap()
             let option = settings.staticTexts.matching(keyboardNamePredicate).firstMatch
-            for _ in 0..<8 where !option.isHittable { settings.swipeUp() }
+            for _ in 0..<8 {
+                if option.exists {
+                    let r=option.frame
+                    if !r.isEmpty && r.midY>100 && r.midY<settings.frame.height-60 { break }
+                }
+                settings.swipeUp()
+            }
             XCTAssertTrue(option.waitForExistence(timeout: 8), settings.debugDescription)
             option.tap()
         }
