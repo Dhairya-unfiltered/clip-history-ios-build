@@ -45,7 +45,7 @@ import AVFoundation
         }
         let lower = result.lowercased()
         print("Synthetic speech result: " + result)
-        precondition(lower.contains("report") && lower.contains("tomorrow"), "Expected recognizable synthetic speech")
+        precondition(lower.trimmingCharacters(in: .punctuationCharacters) == "please send the blue report tomorrow", "Expected exact synthetic words, without repetition")
         print("PASS: real offline Whisper inference on synthetic 16 kHz mono speech")
     }
 }
