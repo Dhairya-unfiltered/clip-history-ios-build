@@ -494,8 +494,9 @@ final class HistoryStore {
         var found: HistoryItem?
         _ = perform {
             _ = try db()
-            found = try statement("SELECT body,captured,length(body),digest FROM clips WHERE id=?") { s in
-                try bind(displayed.id.uuidString, 1, s)
+            found = try statement("SELECT CASE WHEN length(body)<=? THEN body ELSE NULL END,captured,length(body),digest FROM clips WHERE id=?") { s in
+                try bind(Self.maxClipBytes, 1, s)
+                try bind(displayed.id.uuidString, 2, s)
                 guard try stepRow(s) else { return nil }
                 let count = Int(sqlite3_column_int64(s, 2))
                 guard count <= Self.maxClipBytes else { throw StoreError.previewOnly }
@@ -507,6 +508,7 @@ final class HistoryStore {
                 } else { guard text.utf8.elementsEqual(displayed.text.utf8) else { return nil } }
                 return HistoryItem(id: displayed.id, text: text, capturedAt: Date(timeIntervalSince1970: sqlite3_column_double(s, 1)))
             }
+            updateSnapshot { $0.error = nil }
         }
         return found
     }
