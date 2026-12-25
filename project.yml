@@ -66,6 +66,7 @@ targets:
       - path: SharedResources/UNICODE-LICENSE.txt
         buildPhase: resources
       - path: Shared/WordSuggestions.swift
+      - path: Shared/KeyboardTypingRules.swift
       - path: ClipboardHistoryApp/VoiceSpeechEngine.swift
       - path: VoiceAssets/ggml-tiny-q5_1.bin
         buildPhase: resources

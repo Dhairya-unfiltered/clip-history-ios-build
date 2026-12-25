@@ -9,3 +9,5 @@ swiftc -O Shared/WordSuggestions.swift Tests/WordSuggestionsTests.swift -o "$TMP
 "$TMP_DIR/word-tests"
 swiftc -O Shared/WordDictionaryTransfer.swift Tests/WordDictionaryTests.swift -o "$TMP_DIR/dictionary-tests"
 "$TMP_DIR/dictionary-tests"
+swiftc -O Shared/KeyboardTypingRules.swift Tests/KeyboardTypingTests.swift -o "$TMP_DIR/typing-tests"
+"$TMP_DIR/typing-tests"

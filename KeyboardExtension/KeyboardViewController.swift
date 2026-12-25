@@ -752,21 +752,20 @@ final class KeyboardViewController: UIInputViewController {
     private func type(_ text: String) {
         // For normal letters, insert immediately. Only the optional double-space
         // shortcut needs a pre-insertion document-context read.
-        if text == " ", textDocumentProxy.autocapitalizationType == .sentences {
-            let before = textDocumentProxy.documentContextBeforeInput ?? ""
-            if before.last == " ", before.dropLast().last?.isLetter == true,
-               (textDocumentProxy.selectedText ?? "").isEmpty {
-                textDocumentProxy.deleteBackward()
-                textDocumentProxy.insertText(". ")
-            } else { textDocumentProxy.insertText(text) }
-        } else {
-            textDocumentProxy.insertText(text)
+        let proxy = textDocumentProxy
+        let edit = KeyboardTypingRules.edit(for: text, sentenceCapitalization: text == " " && proxy.autocapitalizationType == .sentences) {
+            (proxy.documentContextBeforeInput, proxy.selectedText)
+        }
+        switch edit {
+        case .insert(let exactText): proxy.insertText(exactText)
+        case .replacePreviousSpaceWithPeriod:
+            proxy.deleteBackward()
+            proxy.insertText(". ")
         }
         if panel == .keys && !symbols && !capsLock {
             let oldShift = shift
-            if text.count == 1, text.first?.isLetter == true {
-                // After a letter the next char normally returns to lower case.
-                shift = textDocumentProxy.autocapitalizationType == .allCharacters
+            if let next = KeyboardTypingRules.shiftAfterSingleLetter(text, allCharacters: proxy.autocapitalizationType == .allCharacters) {
+                shift = next
             } else {
                 applyAutoCapitalization()
             }
