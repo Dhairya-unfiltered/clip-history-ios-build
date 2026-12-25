@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import SQLite3
+import Darwin
 
 /// Indexed, durable history. Only one page is retained by the keyboard; older
 /// clips remain on disk until an explicit delete. All public Async methods do
@@ -26,6 +27,7 @@ final class HistoryStore {
     let usesSharedContainer: Bool
     private let worker = DispatchQueue(label: "cliphistory.sqlite", qos: .userInitiated)
     private var connection: OpaquePointer?
+    private var connectionLock: Int32 = -1
     private var dataVersion: Int64?
     private var anchor: Anchor?
     private var olderAnchors: [Anchor?] = []
@@ -38,6 +40,7 @@ final class HistoryStore {
         var newer = false
         var error: String?
         var recovery: String?
+        var recoverable = false
     }
     private var snapshot = Snapshot()
     private let snapshotLock = NSLock()
@@ -56,6 +59,7 @@ final class HistoryStore {
     var hasNewer: Bool { readSnapshot { $0.newer } }
     var lastError: String? { readSnapshot { $0.error } }
     var recoveryNotice: String? { readSnapshot { $0.recovery } }
+    var canRecover: Bool { readSnapshot { $0.recoverable } }
 
     /// The shared production instance is entirely lazy. Eager mode is useful
     /// only for deterministic non-UI clients/tests that need immediate results.
@@ -66,7 +70,31 @@ final class HistoryStore {
         self.usesSharedContainer = sharedContainer
         if !deferOpen { _ = reload() }
     }
-    deinit { if let connection = connection { sqlite3_close_v2(connection) } }
+    deinit { closeConnection() }
+
+    private func lockDatabase(exclusive: Bool) throws -> Int32 {
+        guard let url = databaseURL else { throw StoreError.unavailable }
+        let path = url.path + ".lock"
+        let fd = Darwin.open(path, O_CREAT | O_RDWR, mode_t(0o600))
+        guard fd >= 0 else { throw StoreError.unavailable }
+        guard Darwin.flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
+            Darwin.close(fd); throw StoreError.unavailable
+        }
+        return fd
+    }
+    private func unlockDatabase(_ fd: Int32) {
+        if fd >= 0 { _ = Darwin.flock(fd, LOCK_UN); _ = Darwin.close(fd) }
+    }
+    private func closeConnection() {
+        if let connection = connection { sqlite3_close_v2(connection) }
+        connection = nil
+        unlockDatabase(connectionLock)
+        connectionLock = -1
+        dataVersion = nil
+    }
+    private var recoveryMarker: URL? {
+        databaseURL?.deletingLastPathComponent().appendingPathComponent("history-recovery-v1")
+    }
 
     private enum StoreError: Error {
         case unavailable, sqlite(Int32), invalidLegacy, legacyTooLarge, invalidInput, oversized, previewOnly
@@ -86,13 +114,16 @@ final class HistoryStore {
         try? fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
                               ofItemAtPath: url.deletingLastPathComponent().path)
         #endif
+        let lock = try lockDatabase(exclusive: false)
         var pointer: OpaquePointer?
         let result = sqlite3_open_v2(url.path, &pointer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
         guard result == SQLITE_OK, let pointer = pointer else {
             if let pointer = pointer { sqlite3_close_v2(pointer) }
+            unlockDatabase(lock)
             throw StoreError.sqlite(result)
         }
         connection = pointer
+        connectionLock = lock
         sqlite3_busy_timeout(pointer, 1500)
         do {
             try execute("PRAGMA journal_mode=WAL")
@@ -107,13 +138,16 @@ final class HistoryStore {
             try execute("CREATE TABLE IF NOT EXISTS tombstones (digest TEXT PRIMARY KEY, deleted REAL NOT NULL)")
             try execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             try migrate()
-            if try meta("recovery") != nil {
-                updateSnapshot { $0.recovery = "An unreadable older history file was preserved separately. New clips can still be saved." }
+            if let recovery = try meta("recovery") {
+                updateSnapshot {
+                    $0.recovery = recovery == "sqlite-recovered"
+                        ? "The damaged database was preserved in a recovery folder. New history is ready."
+                        : "An unreadable older history file was preserved separately. New clips can still be saved."
+                }
             }
             return pointer
         } catch {
-            sqlite3_close_v2(pointer)
-            connection = nil
+            closeConnection()
             throw error
         }
     }
@@ -206,6 +240,18 @@ final class HistoryStore {
     }
 
     private func migrate() throws {
+        if let marker = recoveryMarker, FileManager.default.fileExists(atPath: marker.path) {
+            // Explicit recovery already preserved the previous database. Never
+            // replay old legacy/deletion files that were retired before damage.
+            try transaction {
+                if try meta("file-migrated") == nil { try setMeta("file-migrated", "recovered-skip") }
+                let owner = Bundle.main.bundleIdentifier ?? "tests"
+                let key = "defaults-migrated:" + owner
+                if try meta(key) == nil { try setMeta(key, "recovered-skip") }
+                try setMeta("recovery", "sqlite-recovered")
+            }
+            return
+        }
         // Each source is atomically converted once. The old source survives any
         // failed transaction, including force quit, disk full or decode failure.
         if try meta("file-migrated") == nil {
@@ -372,16 +418,21 @@ final class HistoryStore {
         case StoreError.oversized: message = "This clip is larger than 1 MB and was not saved to history. The original clipboard is unchanged."
         case StoreError.legacyTooLarge: message = "Older history is too large to migrate safely. It remains intact; no old data was deleted."
         case StoreError.previewOnly: message = "This large saved clip cannot be pasted safely by the keyboard. The original is preserved."
-        case StoreError.sqlite(let result) where result == SQLITE_CORRUPT || result == SQLITE_NOTADB:
+        case StoreError.sqlite(let result) where (result & 0xFF) == SQLITE_CORRUPT || (result & 0xFF) == SQLITE_NOTADB:
             // Never unlink/replace a corrupt SQLite database or WAL. Existing
             // memory rows remain intact; stop writes until recovery is explicit.
             message = "History database appears damaged. The database and journal were preserved; no reset was performed."
+            updateSnapshot { $0.recoverable = true }
+            closeConnection()
         default: break
         }
         updateSnapshot { $0.error = message }
     }
 
     private func perform(_ body: () throws -> Void) -> Bool {
+        // Once actual corruption was detected, normal requests cannot reopen or
+        // rewrite these files. Only an explicit recovery action may proceed.
+        guard !canRecover else { return false }
         do { try body(); return true }
         catch { handle(error); return false }
     }
@@ -481,6 +532,75 @@ final class HistoryStore {
     @discardableResult func showOlder() -> Bool { worker.sync { pageWork(1) } }
     @discardableResult func showNewer() -> Bool { worker.sync { pageWork(-1) } }
     @discardableResult func showNewest() -> Bool { worker.sync { pageWork(0) } }
+
+    /// Verify the original and copied bytes in bounded chunks before allowing
+    /// any source removal. The user must explicitly confirm recovery in the UI.
+    private func fileDigest(_ url: URL) throws -> (Int, SHA256.Digest) {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA256()
+        var count = 0
+        while let chunk = try file.read(upToCount: 65_536), !chunk.isEmpty {
+            hash.update(data: chunk)
+            count += chunk.count
+        }
+        return (count, hash.finalize())
+    }
+    private func recoverWork() -> Bool {
+        guard canRecover, let db = databaseURL, let marker = recoveryMarker else { return false }
+        closeConnection()
+        do {
+            let lock = try lockDatabase(exclusive: true)
+            do {
+                defer { unlockDatabase(lock) }
+                let fm = FileManager.default
+                let sources = [db, URL(fileURLWithPath: db.path + "-wal"), URL(fileURLWithPath: db.path + "-shm")]
+                    .filter { fm.fileExists(atPath: $0.path) }
+                guard sources.contains(db) else { throw StoreError.unavailable }
+                let recovery = db.deletingLastPathComponent().appendingPathComponent("History-Recovery", isDirectory: true)
+                try fm.createDirectory(at: recovery, withIntermediateDirectories: true)
+                let identifier = "sqlite-" + UUID().uuidString
+                let stage = recovery.appendingPathComponent(identifier + ".staging", isDirectory: true)
+                let destination = recovery.appendingPathComponent(identifier, isDirectory: true)
+                try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+                for source in sources {
+                    let copy = stage.appendingPathComponent(source.lastPathComponent)
+                    try fm.copyItem(at: source, to: copy)
+                    let originalHash = try fileDigest(source), copiedHash = try fileDigest(copy)
+                    guard originalHash.0 == copiedHash.0 && originalHash.1 == copiedHash.1 else { throw StoreError.unavailable }
+                    let handle = try FileHandle(forWritingTo: copy)
+                    do { try handle.synchronize(); try handle.close() }
+                    catch { try? handle.close(); throw error }
+                }
+                // Move a complete verified group atomically on the same volume.
+                // Only once promoted and marked may the verified originals be
+                // retired. Never discard the quarantine on any later failure.
+                try fm.moveItem(at: stage, to: destination)
+                #if os(iOS)
+                try Data(identifier.utf8).write(to: marker, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                #else
+                try Data(identifier.utf8).write(to: marker, options: .atomic)
+                #endif
+                for source in sources.reversed() { try fm.removeItem(at: source) }
+            }
+            anchor = nil; olderAnchors = []; nextAnchor = nil
+            updateSnapshot { $0 = Snapshot(recovery: "The damaged database was preserved in a recovery folder. New history is ready.") }
+            try refresh(force: true)
+            return true
+        } catch {
+            // The source was never overwritten, and a promoted quarantine is
+            // retained if a later stage failed. Do not claim fresh history.
+            updateSnapshot {
+                $0.recoverable = true
+                $0.error = "Recovery could not be completed safely. Close other ClipHistory sessions or free storage; the preserved data has not been discarded."
+            }
+            return false
+        }
+    }
+    func recoverCorruptDatabaseAsync(_ completion: @escaping (Bool) -> Void) {
+        asynchronous({ self.recoverWork() }, completion)
+    }
+    @discardableResult func recoverCorruptDatabase() -> Bool { worker.sync { recoverWork() } }
 
     private func asynchronous<T>(_ body: @escaping () -> T, _ completion: @escaping (T) -> Void) {
         worker.async {
