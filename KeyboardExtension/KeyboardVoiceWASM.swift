@@ -21,10 +21,12 @@ final class KeyboardVoiceWASM: NSObject, WKScriptMessageHandler, WKNavigationDel
             .appendingPathComponent("index.html")
         for page in [direct, embedded].compactMap({ $0 }) {
             let folder = page.deletingLastPathComponent()
-            if FileManager.default.fileExists(atPath: page.path),
-               FileManager.default.fileExists(atPath: folder.appendingPathComponent("infer.js").path) {
-                return page
+            func contains(_ names: [String]) -> Bool {
+                names.allSatisfy { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
             }
+            let primary = contains(["needle.js", "shruti-wasm-bytes.js", "shruti-hi-bytes.js", "shruti-gu-bytes.js", "shruti.js"])
+            let legacy = contains(["clip-voice.js", "clip-model.js", "infer.js"])
+            if FileManager.default.fileExists(atPath: page.path), primary || legacy { return page }
         }
         return nil
     }
