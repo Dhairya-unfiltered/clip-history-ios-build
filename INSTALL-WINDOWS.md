@@ -34,7 +34,13 @@ Do not delete the app when refreshing it. Install/refresh with the same Apple Ac
 5. Open any ordinary text field, press and hold the globe key, and select **Clip History**.
 6. Approve the iOS paste prompt if it appears. The current copied text becomes the first row. Tap the row to insert it.
 
-If automatic capture is denied by the paste-permission setting, tap the blue **Paste** control in the keyboard. Because that is a direct user paste action, iOS permits it without the programmatic-paste alert.
+The top toolbar has separate typing, history and emoji panels; the small native paste icon inserts the current clipboard at the cursor. Copy uses the selected host text. Long-press backspace to repeat; long-press space and drag to move the cursor. In History, select multiple clips and tap the trash icon to delete them.
+
+## Floating capture and shared history
+
+Open Clip History and tap the PiP icon in Floating capture. Copy text or links in other apps. The display shows the count, not private clipboard content. iOS can limit background clipboard access or suspend the process; PiP does not guarantee recording every copy, especially very fast copies. Stop the floating window when finished.
+
+The unsigned IPA keeps the existing free-signing workflow: app and keyboard have separate sandboxes. The app's Send to keyboard action transfers the stored clips using the local system clipboard; open the Clip History keyboard to import. This replaces the clipboard and expires in ten minutes. To obtain automatic shared history, both targets must be signed with compatible App Groups entitlements (see project-shared.yml). Free personal-team signing may not support this capability. No private APIs or bypasses are used.
 
 ## Free-signing limits
 
@@ -45,7 +51,7 @@ If automatic capture is denied by the paste-permission setting, tap the blue **P
 ## If something fails
 
 - **Keyboard is not listed:** launch Clip History once, restart the iPhone, then return to Add New Keyboard.
-- **No clipboard entry appears:** confirm Allow Full Access is on; then use the blue Paste control once.
+- **No clipboard entry appears:** confirm Allow Full Access is on; then check the system paste permission.
 - **App no longer opens after a week:** open Sideloadly and refresh/reinstall the same IPA with the same Apple Account without deleting it first.
 - **Sideloadly does not see the phone:** unlock it, reconnect USB, open iTunes, and confirm the Trust prompt.
 - **GitHub build is red:** open the failed step and keep its log; it will contain the compiler error needed for diagnosis.

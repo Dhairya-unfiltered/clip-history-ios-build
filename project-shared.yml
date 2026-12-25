@@ -1,0 +1,12 @@
+# Optional signed configuration, only when both provisioning profiles support this App Group.
+include:
+  - project.yml
+targets:
+  ClipboardHistory:
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: SharedHistory.entitlements
+  ClipboardHistoryKeyboard:
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: SharedHistory.entitlements
