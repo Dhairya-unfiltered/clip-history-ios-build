@@ -1,0 +1,31 @@
+name: Keyboard direct capture smoke
+on:
+  push:
+    branches: [voice-capture-fix]
+permissions: {contents: read}
+jobs:
+  capture:
+    runs-on: macos-15
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Typecheck extension source with actual iOS SDK
+        run: |
+          curl -fL --retry 3 https://github.com/ggml-org/whisper.cpp/releases/download/v1.7.5/whisper-v1.7.5-xcframework.zip -o /tmp/whisper.zip
+          echo "c7faeb328620d6012e130f3d705c51a6ea6c995605f2df50f6e1ad68c59c6c4a  /tmp/whisper.zip" | shasum -a 256 -c -
+          ditto -x -k /tmp/whisper.zip /tmp/whisper
+          framework="$(find /tmp/whisper -path '*/ios-arm64/*' -type d -name whisper.framework | head -n1)"
+          test -n "$framework"
+          xcrun swiftc -typecheck -application-extension -target arm64-apple-ios16.4 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -F "$(dirname "$framework")" ClipboardHistoryApp/VoiceSpeechEngine.swift KeyboardExtension/KeyboardVoiceWASM.swift KeyboardExtension/KeyboardVoiceSession.swift
+      - name: Real WebKit bridge with synthetic microphone data
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          source=Path("KeyboardExtension/KeyboardVoiceSession.swift").read_text()
+          page=re.search(r'private static let localPage = """\n(.*?)\n"""',source,re.S)
+          assert page
+          Path("/tmp/capture.html").write_text(page.group(1))
+          PY
+          swiftc -parse-as-library Tests/VoiceCaptureWebKitProbe.swift -framework AppKit -framework WebKit -o /tmp/capture-probe
+          /tmp/capture-probe /tmp/capture.html
