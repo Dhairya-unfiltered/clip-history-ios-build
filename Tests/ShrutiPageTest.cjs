@@ -22,6 +22,17 @@ async function freshSession(){
  console.log("SHRUTI PAGE COLD",Date.now()-start);
  messages=[];
 }
+function words(text){return text.toLowerCase().replace(/[^\p{L}\p{N}' ]/gu," ").trim().split(/\s+/).filter(Boolean);}
+function wer(ref,hyp){
+ const a=words(ref),b=words(hyp);
+ let d=Array.from({length:b.length+1},(_,i)=>i);
+ for(let i=1;i<=a.length;i++){
+   const next=[i];
+   for(let j=1;j<=b.length;j++)next[j]=Math.min(d[j]+1,next[j-1]+1,d[j-1]+(a[i-1]!==b[j-1]?1:0));
+   d=next;
+ }
+ return d[b.length]/Math.max(1,a.length);
+}
 async function main(){
  const cases=[
   ["english","result",/please send (?:the|a) blue report tomorrow/i],
@@ -47,6 +58,7 @@ async function main(){
    assert.equal(messages[0].type,type);
    assert.match(messages[0].text,expected);
    assert.ok(elapsed<2000,"Short utterance exceeds CI target");
+   if(name==="english")console.log("SHRUTI ENGLISH WER",wer("please send the blue report tomorrow",messages[0].text));
    await clipWasmRun(name,pcm.toString("base64"),"auto");
    assert.equal(messages.length,1,"One session must never emit a second result");
  }
@@ -81,6 +93,7 @@ async function main(){
    assert.equal(messages.length,1);
    assert.equal(messages[0].type,"result");
    assert.match(messages[0].text,/एक तरह से.*प्रेमचंद/);
+   assert.match(messages[0].text,/આપણે.*ચાલુ/);
    assert.match(messages[0].text,/ચાર.*round/);
    assert.match(messages[0].text,/एकदम level/);
  }
