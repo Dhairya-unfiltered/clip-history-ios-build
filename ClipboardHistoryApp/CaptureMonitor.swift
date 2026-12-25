@@ -177,7 +177,9 @@ final class CaptureMonitor: NSObject, ObservableObject {
     }
 
     func exportToKeyboard() {
-        guard let data = try? JSONEncoder().encode(items) else { return }
+        EmojiAliases.shared.reload()
+        let transfer = HistoryTransfer(items: items, emojiAliases: EmojiAliases.shared.values)
+        guard let data = try? JSONEncoder().encode(transfer) else { return }
         let board = UIPasteboard.general
         var entry: [String: Any] = [HistoryStore.transferType: data]
         if let first = items.first { entry[UTType.utf8PlainText.identifier] = first.text }

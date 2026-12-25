@@ -1,6 +1,10 @@
 import UIKit
 import UniformTypeIdentifiers
 
+private final class ClickInputView: UIInputView, UIInputViewAudioFeedback {
+    var enableInputClicksWhenVisible: Bool { true }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private enum Panel { case keys, history, emoji }
     private let store = HistoryStore.shared
@@ -10,11 +14,10 @@ final class KeyboardViewController: UIInputViewController {
     private let empty = UILabel()
     private let clipboardButton = UIButton(type: .system)
     private let lettersButton = UIButton(type: .system)
-    private let emojiButton = UIButton(type: .system)
     private let editButton = UIButton(type: .system)
     private let pasteControl: UIPasteControl = {
         var configuration = UIPasteControl.Configuration()
-        configuration.displayMode = .iconOnly
+        configuration.displayMode = .labelOnly
         configuration.cornerStyle = .capsule
         configuration.baseBackgroundColor = .tertiarySystemFill
         configuration.baseForegroundColor = .label
@@ -34,7 +37,19 @@ final class KeyboardViewController: UIInputViewController {
     private var lastCount: Int? = UserDefaults.standard.object(forKey: "keyboard-last-pasteboard-count") as? Int
     private var dragX: CGFloat = 0
     private var copyButton: UIButton?
-    private let emojis = Array("😀😃😄😁😆😅😂🤣🥹😊🙂🙃😉😍🥰😘😎🤔🤩😴😭😤😅😇🤗😬🙌👏👍👎🤝🙏💪✌️🤞👀❤️🧡💛💚💙💜🤍🖤🔥✨🎉💯✅🚀💻📱📋📌☕🍕🎂🌙☀️🌈🎵⭐️").map(String.init)
+    private let emojiCatalog = EmojiCatalog.shared
+    private let emojiAliases = EmojiAliases.shared
+    private var emojiQuery = ""
+    private var emojiSearching = false
+    private var emojiResults: [EmojiEntry] = []
+    private var emojiCollection: UICollectionView?
+    private var emojiSearchButton: UIButton?
+    private var preview: UILabel?
+    private let feedback = UISelectionFeedbackGenerator()
+
+    override func loadView() {
+        view = ClickInputView(frame: .zero, inputViewStyle: .keyboard)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -63,22 +78,30 @@ final class KeyboardViewController: UIInputViewController {
         ])
 
         configureTool(lettersButton, icon: "keyboard", title: "Letters") { [weak self] in self?.show(.keys) }
-        configureTool(clipboardButton, icon: "doc.on.clipboard", title: "History") { [weak self] in self?.show(.history) }
-        configureTool(emojiButton, icon: "face.smiling", title: "Emoji") { [weak self] in self?.show(.emoji) }
+        configureTool(clipboardButton, icon: "clock.arrow.circlepath", title: "History") { [weak self] in self?.show(.history) }
         configureTool(editButton, icon: "checkmark.circle", title: "Select clips") { [weak self] in self?.toggleSelection() }
         toolbar.addArrangedSubview(lettersButton)
         toolbar.addArrangedSubview(clipboardButton)
-        toolbar.addArrangedSubview(emojiButton)
         toolbar.addArrangedSubview(UIView())
         toolbar.addArrangedSubview(editButton)
         let copy = UIButton(type: .system)
-        configureTool(copy, icon: "doc.on.doc", title: "Copy selected text") { [weak self] in self?.copyText() }
+        copy.setTitle("Copy", for: .normal)
+        copy.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        copy.setTitleColor(.label, for: .normal)
+        copy.setTitleColor(.tertiaryLabel, for: .disabled)
+        copy.backgroundColor = .tertiarySystemFill
+        copy.layer.cornerRadius = 16
+        copy.accessibilityLabel = "Copy selected text"
+        copy.widthAnchor.constraint(equalToConstant: 62).isActive = true
+        copy.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        copy.addAction(UIAction { [weak self] _ in self?.copyText() }, for: .touchUpInside)
         copyButton = copy
         toolbar.addArrangedSubview(copy)
         // Native paste control inserts at the caret; it isn't used to capture history.
         pasteControl.target = pasteReceiver
         pasteControl.accessibilityLabel = "Paste at cursor"
-        pasteControl.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        pasteControl.widthAnchor.constraint(equalToConstant: 68).isActive = true
+        pasteControl.heightAnchor.constraint(equalToConstant: 32).isActive = true
         toolbar.addArrangedSubview(pasteControl)
         pasteReceiver.onReceiveText = { [weak self] text in
             guard let self = self else { return }
@@ -130,6 +153,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         timer?.invalidate(); timer = nil
         stopDeleting()
+        hidePreview()
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
@@ -146,7 +170,9 @@ final class KeyboardViewController: UIInputViewController {
         button.setImage(UIImage(systemName: icon), for: .normal)
         button.tintColor = .label
         button.accessibilityLabel = title
-        button.widthAnchor.constraint(equalToConstant: 42).isActive = true
+        let width = button.widthAnchor.constraint(equalToConstant: 42)
+        width.priority = .defaultHigh
+        width.isActive = true
         button.heightAnchor.constraint(equalToConstant: 34).isActive = true
         button.layer.cornerRadius = 8
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
@@ -157,7 +183,6 @@ final class KeyboardViewController: UIInputViewController {
         pasteControl.isEnabled = hasFullAccess
         lettersButton.backgroundColor = panel == .keys ? .tertiarySystemFill : .clear
         clipboardButton.backgroundColor = panel == .history ? .tertiarySystemFill : .clear
-        emojiButton.backgroundColor = panel == .emoji ? .tertiarySystemFill : .clear
         editButton.isHidden = panel != .history
         let icon = selecting ? (selected.isEmpty ? "xmark.circle" : "trash") : "checkmark.circle"
         editButton.setImage(UIImage(systemName: icon), for: .normal)
@@ -173,9 +198,14 @@ final class KeyboardViewController: UIInputViewController {
         lastCount = count
         UserDefaults.standard.set(count, forKey: "keyboard-last-pasteboard-count")
         if board.contains(pasteboardTypes: [HistoryStore.transferType]),
-           let data = board.data(forPasteboardType: HistoryStore.transferType),
-           let rows = try? JSONDecoder().decode([HistoryItem].self, from: data) {
-            store.importHistory(rows)
+           let data = board.data(forPasteboardType: HistoryStore.transferType) {
+            if let transfer = try? JSONDecoder().decode(HistoryTransfer.self, from: data) {
+                store.importHistory(transfer.items)
+                emojiAliases.replace(transfer.emojiAliases)
+                if panel == .emoji { refreshEmojiResults() }
+            } else if let rows = try? JSONDecoder().decode([HistoryItem].self, from: data) {
+                store.importHistory(rows)
+            }
             table.reloadData()
             refreshHistory()
             return
@@ -210,6 +240,8 @@ final class KeyboardViewController: UIInputViewController {
 
     private func show(_ newPanel: Panel) {
         stopDeleting()
+        hidePreview()
+        if newPanel != .emoji { emojiSearching = false; emojiQuery = "" }
         if newPanel != .history { selecting = false; selected.removeAll() }
         panel = newPanel
         bodyStack.arrangedSubviews.forEach { bodyStack.removeArrangedSubview($0); $0.removeFromSuperview() }
@@ -243,9 +275,54 @@ final class KeyboardViewController: UIInputViewController {
         b.layer.shadowOpacity = 0.10
         b.layer.shadowOffset = CGSize(width: 0, height: 1)
         b.layer.shadowRadius = 0
-        b.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        let normalColor = b.backgroundColor
+        let pop = !special && icon == nil && title.count == 1
+        b.addAction(UIAction { [weak self, weak b] _ in
+            guard let self = self, let b = b else { return }
+            UIDevice.current.playInputClick()
+            self.feedback.selectionChanged()
+            self.feedback.prepare()
+            b.backgroundColor = .systemGray3
+            if pop { self.showPreview(title, over: b) }
+        }, for: .touchDown)
+        b.addAction(UIAction { [weak self, weak b] _ in
+            self?.hidePreview()
+            b?.backgroundColor = normalColor
+            action()
+        }, for: .touchUpInside)
+        b.addAction(UIAction { [weak self, weak b] _ in
+            self?.hidePreview()
+            b?.backgroundColor = normalColor
+        }, for: [.touchCancel, .touchUpOutside, .touchDragExit])
         return b
     }
+
+    private func showPreview(_ text: String, over button: UIView) {
+        hidePreview()
+        let rect = button.convert(button.bounds, to: view)
+        let label = UILabel()
+        label.text = text
+        label.textAlignment = .center
+        label.font = .systemFont(ofSize: 34, weight: .medium)
+        label.textColor = .label
+        label.backgroundColor = .systemBackground
+        label.layer.cornerRadius = 9
+        label.layer.shadowColor = UIColor.black.cgColor
+        label.layer.shadowOpacity = 0.22
+        label.layer.shadowRadius = 5
+        label.layer.shadowOffset = CGSize(width: 0, height: 2)
+        label.layer.borderWidth = 0.5
+        label.layer.borderColor = UIColor.separator.cgColor
+        label.layer.masksToBounds = false
+        label.isUserInteractionEnabled = false
+        let width = max(48, rect.width + 13)
+        label.frame = CGRect(x: max(2, min(rect.midX - width / 2, view.bounds.width - width - 2)),
+                             y: max(1, rect.minY - 60), width: width, height: 61)
+        view.addSubview(label)
+        preview = label
+    }
+
+    private func hidePreview() { preview?.removeFromSuperview(); preview = nil }
 
     private func row(_ views: [UIView], height: CGFloat? = nil, equal: Bool = true) -> UIStackView {
         let stack = UIStackView(arrangedSubviews: views)
@@ -329,28 +406,85 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func buildEmoji() {
-        let scroll = UIScrollView()
-        let grid = UIStackView()
-        grid.axis = .vertical
-        grid.spacing = 4
-        grid.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(grid)
-        NSLayoutConstraint.activate([
-            grid.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            grid.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            grid.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            grid.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            grid.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor)
-        ])
-        for i in stride(from: 0, to: emojis.count, by: 8) {
-            var buttons: [UIView] = emojis[i..<min(i+8,emojis.count)].map { emoji in
-                key(emoji) { [weak self] in self?.type(emoji) }
-            }
-            while buttons.count < 8 { buttons.append(UIView()) }
-            grid.addArrangedSubview(row(buttons, height: 42))
+        emojiAliases.reload()
+        let bar = UIButton(type: .system)
+        bar.contentHorizontalAlignment = .leading
+        bar.backgroundColor = .tertiarySystemFill
+        bar.layer.cornerRadius = 9
+        bar.tintColor = .secondaryLabel
+        bar.titleLabel?.font = .systemFont(ofSize: 14)
+        bar.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
+        bar.accessibilityLabel = "Search emoji"
+        bar.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            if !self.emojiSearching { self.emojiSearching = true; self.show(.emoji) }
+        }, for: .touchUpInside)
+        emojiSearchButton = bar
+        let clear = key("Clear search", icon: "xmark.circle.fill", special: true) { [weak self] in
+            self?.emojiQuery = ""
+            self?.refreshEmojiResults()
         }
-        bodyStack.addArrangedSubview(scroll)
-        bodyStack.addArrangedSubview(bottomRow(history: true))
+        clear.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        let done = key("ABC", special: true) { [weak self] in
+            guard let self = self else { return }
+            if self.emojiSearching { self.emojiSearching = false; self.show(.emoji) }
+            else { self.show(.keys) }
+        }
+        done.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        bodyStack.addArrangedSubview(row([bar, clear, done], height: 34, equal: false))
+
+        let layout = UICollectionViewFlowLayout()
+        layout.scrollDirection = emojiSearching ? .horizontal : .vertical
+        layout.minimumInteritemSpacing = 2
+        layout.minimumLineSpacing = 2
+        let grid = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        grid.backgroundColor = .clear
+        grid.dataSource = self
+        grid.delegate = self
+        grid.register(EmojiKeyCell.self, forCellWithReuseIdentifier: "emoji")
+        grid.showsHorizontalScrollIndicator = false
+        emojiCollection = grid
+        bodyStack.addArrangedSubview(grid)
+        if emojiSearching {
+            let height = grid.heightAnchor.constraint(equalToConstant: 45)
+            height.priority = UILayoutPriority(999)
+            height.isActive = true
+            buildSearchKeys()
+        } else {
+            bodyStack.addArrangedSubview(bottomRow(history: true))
+        }
+        refreshEmojiResults()
+    }
+
+    private func refreshEmojiResults() {
+        emojiResults = emojiCatalog.search(emojiQuery, aliases: emojiAliases.values)
+        emojiSearchButton?.setTitle("  " + (emojiQuery.isEmpty ? "Search emoji" : emojiQuery), for: .normal)
+        emojiCollection?.reloadData()
+        if !emojiResults.isEmpty { emojiCollection?.setContentOffset(.zero, animated: false) }
+    }
+
+    private func buildSearchKeys() {
+        for letters in ["qwertyuiop", "asdfghjkl", "zxcvbnm"] {
+            var buttons = letters.map { letter in
+                key(String(letter)) { [weak self] in
+                    self?.emojiQuery.append(letter)
+                    self?.refreshEmojiResults()
+                }
+            }
+            if letters == "zxcvbnm" {
+                buttons.append(key("Delete search character", icon: "delete.left", special: true) { [weak self] in
+                    guard let self = self, !self.emojiQuery.isEmpty else { return }
+                    self.emojiQuery.removeLast(); self.refreshEmojiResults()
+                })
+            }
+            bodyStack.addArrangedSubview(row(buttons, height: 34))
+        }
+        let space = key("space") { [weak self] in self?.emojiQuery.append(" "); self?.refreshEmojiResults() }
+        let done = key("Done", special: true) { [weak self] in
+            self?.emojiSearching = false; self?.show(.emoji)
+        }
+        done.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        bodyStack.addArrangedSubview(row([space, done], height: 34, equal: false))
     }
 
     private func bottomRow(history: Bool) -> UIStackView {
@@ -368,12 +502,21 @@ final class KeyboardViewController: UIInputViewController {
             self.moreSymbols = false
             self.show(.keys)
         }
-        mode.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        mode.widthAnchor.constraint(equalToConstant: 45).isActive = true
         keys.append(mode)
-        let space = key("space") { [weak self] in self?.type(" ") }
+        let emoji = key("Emoji", icon: "face.smiling", special: true) { [weak self] in
+            guard let self = self else { return }
+            self.emojiSearching = false
+            self.show(self.panel == .emoji ? .keys : .emoji)
+        }
+        emoji.widthAnchor.constraint(equalToConstant: 39).isActive = true
+        keys.append(emoji)
+        let space = key("ClipHistory") { [weak self] in self?.type(" ") }
+        space.accessibilityLabel = "Space"
         space.accessibilityHint = "Hold and drag to move the cursor"
         let drag = UILongPressGestureRecognizer(target: self, action: #selector(moveCursor(_:)))
-        drag.minimumPressDuration = 0.3
+        drag.minimumPressDuration = 0.20
+        drag.allowableMovement = 14
         space.addGestureRecognizer(drag)
         keys.append(space)
         let enter = key("Return", icon: "return", special: true) { [weak self] in self?.type("\n") }
@@ -389,14 +532,25 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func moveCursor(_ gesture: UILongPressGestureRecognizer) {
         guard let v = gesture.view else { return }
-        let x = gesture.location(in: v).x
-        if gesture.state == .began { dragX = x }
-        if gesture.state == .changed {
-            let steps = Int((x - dragX) / 12)
+        let x = gesture.location(in: view).x
+        switch gesture.state {
+        case .began:
+            dragX = x
+            hidePreview()
+            v.backgroundColor = .systemGray3
+            (v as? UIButton)?.setTitle(" ", for: .normal)
+            feedback.selectionChanged()
+        case .changed:
+            let steps = Int((x - dragX) / 6)
             if steps != 0 {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
-                dragX += CGFloat(steps) * 12
+                dragX += CGFloat(steps) * 6
+                feedback.selectionChanged()
             }
+        case .ended, .cancelled, .failed:
+            v.backgroundColor = .systemBackground
+            (v as? UIButton)?.setTitle("ClipHistory", for: .normal)
+        default: break
         }
     }
 
@@ -462,5 +616,51 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
         } else {
             textDocumentProxy.insertText(item.text)
         }
+    }
+}
+
+private final class EmojiKeyCell: UICollectionViewCell {
+    let label = UILabel()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = .systemFont(ofSize: 28)
+        label.textAlignment = .center
+        contentView.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            label.topAnchor.constraint(equalTo: contentView.topAnchor),
+            label.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
+        ])
+        contentView.layer.cornerRadius = 7
+        isAccessibilityElement = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override var isHighlighted: Bool {
+        didSet { contentView.backgroundColor = isHighlighted ? .tertiarySystemFill : .clear }
+    }
+}
+
+extension KeyboardViewController: UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { emojiResults.count }
+    func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+        let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "emoji", for: indexPath) as! EmojiKeyCell
+        let entry = emojiResults[indexPath.item]
+        cell.label.text = entry.emoji
+        cell.accessibilityLabel = entry.name
+        return cell
+    }
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        guard emojiResults.indices.contains(indexPath.item) else { return }
+        UIDevice.current.playInputClick()
+        feedback.selectionChanged()
+        textDocumentProxy.insertText(emojiResults[indexPath.item].emoji)
+        collectionView.deselectItem(at: indexPath, animated: false)
+    }
+    func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout,
+                        sizeForItemAt indexPath: IndexPath) -> CGSize {
+        if emojiSearching { return CGSize(width: 44, height: 42) }
+        return CGSize(width: max(28, floor((collectionView.bounds.width - 16) / 8)), height: 42)
     }
 }

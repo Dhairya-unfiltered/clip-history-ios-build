@@ -34,13 +34,13 @@ Do not delete the app when refreshing it. Install/refresh with the same Apple Ac
 5. Open any ordinary text field, press and hold the globe key, and select **Clip History**.
 6. Approve the iOS paste prompt if it appears. The current copied text becomes the first row. Tap the row to insert it.
 
-The top toolbar has separate typing, history and emoji panels; the small native paste icon inserts the current clipboard at the cursor. Copy uses the selected host text. Long-press backspace to repeat; long-press space and drag to move the cursor. In History, select multiple clips and tap the trash icon to delete them.
+The top toolbar has typing and clock/history controls; the native Paste control inserts the current clipboard at the cursor. Emoji is next to 123 in the bottom row. Tap the search bar to type an emoji query without inserting it into the host text field. Add your own aliases in the app's smiley toolbar button. With free signing, Send to keyboard transfers shortcuts alongside saved clips. System keyboard click sound follows iPhone Settings → Sounds & Haptics → Keyboard Feedback. Copy uses the selected host text. Long-press backspace to repeat; long-press space and drag to move the cursor. In History, select multiple clips and tap the trash icon to delete them.
 
 ## Floating capture and shared history
 
 Open Clip History and tap the PiP icon in Floating capture. Copy text or links in other apps. The display shows the count, not private clipboard content. iOS can limit background clipboard access or suspend the process; PiP does not guarantee recording every copy, especially very fast copies. Stop the floating window when finished.
 
-The unsigned IPA keeps the existing free-signing workflow: app and keyboard have separate sandboxes. The app's Send to keyboard action transfers the stored clips using the local system clipboard; open the Clip History keyboard to import. This replaces the clipboard and expires in ten minutes. To obtain automatic shared history, both targets must be signed with compatible App Groups entitlements (see project-shared.yml). Free personal-team signing may not support this capability. No private APIs or bypasses are used.
+The unsigned IPA keeps the existing free-signing workflow: app and keyboard have separate sandboxes. The app's Send to keyboard action transfers the stored clips and emoji shortcuts using the local system clipboard; open the Clip History keyboard to import. This replaces the clipboard and expires in ten minutes. To obtain automatic shared history, both targets must be signed with compatible App Groups entitlements (see project-shared.yml). Free personal-team signing may not support this capability. No private APIs or bypasses are used.
 
 ## Free-signing limits
 

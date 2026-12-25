@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var selecting = false
     @State private var selected = Set<UUID>()
     @State private var settings = false
+    @State private var showEmojiShortcuts = false
     @State private var showTransferHelp = false
 
     private var visible: [HistoryItem] {
@@ -83,6 +84,10 @@ struct ContentView: View {
                         .accessibilityLabel("Settings")
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { showEmojiShortcuts = true } label: { Image(systemName: "face.smiling") }
+                        .accessibilityLabel("Emoji shortcuts")
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button(selecting ? "Done" : "Select") {
                         selecting.toggle()
                         selected.removeAll()
@@ -91,11 +96,12 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $settings) { settingsSheet }
+            .sheet(isPresented: $showEmojiShortcuts) { EmojiShortcutView(sharedHistory: monitor.sharedHistory, transfer: monitor.exportToKeyboard) }
             .alert("Send clips to keyboard", isPresented: $showTransferHelp) {
                 Button("Send", action: monitor.exportToKeyboard)
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This replaces your current system clipboard with a transfer of your saved clips. Open the Clip History keyboard to import them.")
+                Text("This replaces your current system clipboard with a transfer of your saved clips and emoji shortcuts. Open the Clip History keyboard to import them.")
             }
             .onAppear { monitor.setForeground(scenePhase == .active) }
             .onChange(of: scenePhase) { phase in monitor.setForeground(phase == .active) }
@@ -136,7 +142,7 @@ struct ContentView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !monitor.sharedHistory && !monitor.items.isEmpty {
+                if !monitor.sharedHistory && (!monitor.items.isEmpty || !EmojiAliases.shared.values.isEmpty) {
                     Button("Send to keyboard") { showTransferHelp = true }
                         .font(.caption.weight(.medium))
                 }

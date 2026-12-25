@@ -27,6 +27,8 @@ xcodebuild \
 
 test -d "$APP_PATH"
 test -d "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex"
+test -s "$APP_PATH/EmojiCatalog.json"
+test -s "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/EmojiCatalog.json"
 
 rm -rf "$IPA_STAGE"
 mkdir -p "$IPA_STAGE/Payload"
