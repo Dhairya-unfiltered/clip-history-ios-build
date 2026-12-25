@@ -87,6 +87,23 @@ jobs:
                       (p/(name+'.txt')).write_text(t)
                       print('REAL SOURCE sarvamai/indic-diarbench CC-BY-4.0',lang,row.get('sample_id'),a,b,'overlap',ov,'reference',t)
                   except Exception as e: print('Natural sample not available:',lang,offset,type(e).__name__,str(e)[:160])
+          # MonsoonASR En-IN has genuine Indian-accent conversational English.
+          # Read only transcript and audio; no demographics are used or logged.
+          for offset in [0,2,3,4]:
+              try:
+                  url='https://datasets-server.huggingface.co/rows?'+urllib.parse.urlencode({'dataset':'VoiceArena/MonsoonASR-Open-ASR-leaderboard-en-IN','config':'default','split':'test','offset':offset,'length':1})
+                  row=json.loads(fetch(url,2*1024*1024))['rows'][0]['row']
+                  name='real-en'+str(offset)
+                  raw=p/(name+'-audio')
+                  raw.write_bytes(fetch(row['audio'][0]['src'],4*1024*1024,20))
+                  af=p/(name+'.wav')
+                  subprocess.run(['afconvert','-f','WAVE','-d','LEI16@16000','-c','1',str(raw),str(af)],check=True)
+                  with wave.open(str(af),'rb') as f:
+                      pcm=f.readframes(f.getnframes())
+                  (p/(name+'.pcm')).write_bytes(pcm)
+                  (p/(name+'.txt')).write_text(row['text'])
+                  print('REAL SOURCE VoiceArena/MonsoonASR-Open-ASR-leaderboard-en-IN CC-BY-4.0',offset,'reference',row['text'])
+              except Exception as e: print('Natural Indian English unavailable:',offset,type(e).__name__,str(e)[:160])
           PY
           bash scripts/prepare-voice-assets.sh
           framework="$(find VoiceAssets/whisper.xcframework -path '*/macos*/*' -type d -name whisper.framework | head -n 1)"
@@ -144,7 +161,7 @@ jobs:
             if(loaded<0) throw Error(M.UTF8ToString(M._needle_last_error()));
             assert(M._needle_models() & 2);
             console.log('SHRUTI model ready',lang,'ms',Date.now()-start);
-            for (const name of ['english','mixed-hi','mixed-gu','real-hi0','real-gu0','real-hi1','real-gu1','real-hi2','real-gu2','real-hi3','real-gu3']) {
+            for (const name of ['english','mixed-hi','mixed-gu','real-hi0','real-gu0','real-hi1','real-gu1','real-hi2','real-gu2','real-hi3','real-gu3','real-en0','real-en2','real-en3','real-en4']) {
              const f='benchmark/'+name+'.pcm';
              if (!fs.existsSync(f)) continue;
              const raw=fs.readFileSync(f);
