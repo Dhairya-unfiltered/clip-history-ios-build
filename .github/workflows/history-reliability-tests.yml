@@ -1,0 +1,22 @@
+name: History reliability native checks
+on:
+  push:
+    branches: [history-reliability-fix]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  history:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run native SQLite checks
+        run: |
+          set -euo pipefail
+          # This branch owns storage, not the parent's pending EmojiCatalog paging change.
+          # Run all baseline emoji tests plus every history test; parent runs the new
+          # emoji pagination assertions in the integrated build.
+          sed '/blank query flooded emoji grid/d; /direct emoji ignored zero limit/d; /let page1 = catalog.browsePage/d; /let page2 = catalog.browsePage/d; /emoji page overlap or wrong size/d; /emoji page exceeded catalog bounds/d' Tests/ClipboardRegressionTests.swift > "$RUNNER_TEMP/ClipboardRegressionTests.swift"
+          swiftc -swift-version 5 -O Shared/ClipboardCore.swift KeyboardExtension/HistoryStore.swift Shared/EmojiCatalog.swift "$RUNNER_TEMP/ClipboardRegressionTests.swift" -lsqlite3 -o "$RUNNER_TEMP/history-tests"
+          "$RUNNER_TEMP/history-tests"
