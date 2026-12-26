@@ -80,6 +80,12 @@ final class KeyboardViewController: UIInputViewController {
     private var historyTapToken = UUID()
     private let clipboardButton = UIButton(type: .system)
     private let voiceButton = UIButton(type: .system)
+    private var sarvamKeyEditing = false
+    private var sarvamKeyDraft = ""
+    private var sarvamKeyPage = 0
+    private weak var sarvamKeyMask: UILabel?
+    private var sarvamRecording = false
+    private var sarvamEnabled: Bool { UserDefaults.standard.bool(forKey: "sarvam-consented-v1") }
     private var voiceSession: KeyboardVoiceSession?
     private var voiceState: KeyboardVoiceSession.State = .idle
     private var voiceToken = UUID()
@@ -606,18 +612,20 @@ final class KeyboardViewController: UIInputViewController {
         guard hasFullAccess else { showFailure("Enable Allow Full Access to use voice typing."); return }
         guard textDocumentProxy.isSecureTextEntry != true else { showFailure("Voice typing is unavailable here."); return }
         if panel == .voice {
+            if sarvamKeyEditing { cancelSarvamKey(); return }
             if pendingVoice != nil { pendingVoice = nil; pendingVoiceReason = nil; beginVoice() }
             else { voiceControlTapped() }
             return
         }
         // A mic tap always means record now, never paste a previously prepared result.
         show(.voice)
-        beginVoice()
+        if sarvamEnabled, SarvamKeyStore.load() != nil { beginVoice() }
     }
 
     private func buildVoice() {
+        if sarvamKeyEditing { buildSarvamKeyEntry(); return }
         let automatic = UILabel()
-        automatic.text = "Offline · English, Hinglish, Gujlish"
+        automatic.text = sarvamRecording ? "Sarvam cloud · English, Hinglish, Gujlish" : "Voice · English, Hinglish, Gujlish"
         automatic.font = .systemFont(ofSize: 12, weight: .medium)
         automatic.textColor = .secondaryLabel
         automatic.textAlignment = .center
@@ -664,6 +672,9 @@ final class KeyboardViewController: UIInputViewController {
         let abc = key("ABC", special: true) { [weak self] in self?.show(.keys) }
         abc.widthAnchor.constraint(equalToConstant: 72).isActive = true
         bodyStack.addArrangedSubview(row([abc, control], height: 42, equal: false))
+        let setup = key(SarvamKeyStore.load() == nil ? "Set up Sarvam" : "Sarvam key", special: true) { [weak self] in self?.openSarvamKey() }
+        let offline = key("Offline", special: true) { [weak self] in self?.beginVoice(forceOffline: true) }
+        bodyStack.addArrangedSubview(row([setup, offline], height: 32, equal: true))
         updateVoiceState(.idle)
     }
 
@@ -681,9 +692,12 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func beginVoice() {
+    private func beginVoice(forceOffline: Bool = false) {
         guard panel == .voice, let capture = voiceCaptureView, hasFullAccess,
               voiceSession?.busy != true else { return }
+        let sarvamKey = forceOffline ? nil : SarvamKeyStore.load()
+        if !forceOffline && (!sarvamEnabled || sarvamKey == nil) { openSarvamKey(); return }
+        sarvamRecording = !forceOffline
         pendingVoice = nil
         pendingVoiceReason = nil
         voiceDestination = currentVoiceDestination
@@ -697,10 +711,11 @@ final class KeyboardViewController: UIInputViewController {
             guard let self = self, let capture = capture,
                   self.panel == .voice, self.voiceToken == token else { return }
             self.view.layoutIfNeeded()
-            session.start(in: capture, language: .automatic, onState: { [weak self] state in
+            let stateCallback: (KeyboardVoiceSession.State) -> Void = { [weak self] state in
                 guard let self = self, self.panel == .voice, self.voiceToken == token else { return }
                 self.updateVoiceState(state)
-            }, onResult: { [weak self] result in
+            }
+            let resultCallback: (VoiceRecognitionResult) -> Void = { [weak self] result in
                 guard let self = self, self.panel == .voice, self.voiceToken == token else { return }
                 let destination = self.voiceDestination
                 // Stop was an explicit request to dictate. Auto-insert only at the unchanged cursor.
@@ -714,7 +729,11 @@ final class KeyboardViewController: UIInputViewController {
                     self.pendingVoiceReason = result.reviewReason ?? "Review before inserting."
                     self.updateVoiceState(.idle)
                 }
-            })
+            }
+            if let sarvamKey, self.sarvamRecording {
+                session.startSarvam(in: capture, explicitConsent: true, key: sarvamKey,
+                                    onState: stateCallback, onResult: resultCallback)
+            } else { session.start(in: capture, language: .automatic, onState: stateCallback, onResult: resultCallback) }
         }
     }
 
@@ -728,17 +747,17 @@ final class KeyboardViewController: UIInputViewController {
         voiceReviewLabel?.text = reviewing ? pendingVoice : nil
         switch state {
         case .starting:
-            voiceStatus?.text = "Starting mic… Wait for Listening."
+            voiceStatus?.text = sarvamRecording ? "Connecting to Sarvam… Wait for Listening." : "Starting mic… Wait for Listening."
             voiceControl?.setTitle("Cancel", for: .normal)
         case .recording:
-            voiceStatus?.text = "Listening · Tap Stop when done"
+            voiceStatus?.text = sarvamRecording ? "Sarvam cloud · Listening · Tap Stop" : "Listening · Tap Stop when done"
             voiceControl?.setTitle("Stop", for: .normal)
         case .processing:
-            voiceStatus?.text = "Transcribing on your phone…"
+            voiceStatus?.text = sarvamRecording ? "Sarvam · Finishing transcript…" : "Transcribing on your phone…"
             voiceControl?.setTitle("Cancel", for: .normal)
         case .idle:
-            voiceStatus?.text = pendingVoice == nil ? "Tap Record to dictate. No audio leaves your phone." : (pendingVoiceReason ?? "Review before inserting.")
-            voiceControl?.setTitle(pendingVoice == nil ? "Record" : "Insert", for: .normal)
+            voiceStatus?.text = pendingVoice == nil ? (sarvamEnabled && SarvamKeyStore.load() != nil ? "Sarvam cloud · Your API credits" : "Set up Sarvam for online voice, or choose Offline.") : (pendingVoiceReason ?? "Review before inserting.")
+            voiceControl?.setTitle(pendingVoice == nil ? "Sarvam Record" : "Insert", for: .normal)
         case .failed(let message):
             voiceStatus?.text = message
             voiceControl?.setTitle("Retry", for: .normal)
@@ -746,6 +765,65 @@ final class KeyboardViewController: UIInputViewController {
         voiceButton.setImage(UIImage(systemName: state == .recording ? "stop.circle.fill" : "mic"), for: .normal)
         voiceButton.tintColor = state == .recording ? .systemRed : .label
         voiceButton.accessibilityLabel = state == .recording ? "Stop recording" : (reviewing ? "Discard and record again" : "Voice typing")
+    }
+
+    private func openSarvamKey() {
+        guard !sarvamKeyEditing else { return }
+        stopVoice()
+        sarvamKeyEditing = true
+        sarvamKeyDraft = ""
+        sarvamKeyPage = 0
+        show(.voice)
+    }
+    private func cancelSarvamKey() {
+        sarvamKeyDraft.removeAll(keepingCapacity: false)
+        sarvamKeyEditing = false
+        show(.voice)
+    }
+    private func buildSarvamKeyEntry() {
+        let note = UILabel()
+        note.text = SarvamKeyStore.consent
+        note.font = .systemFont(ofSize: 10, weight: .medium)
+        note.numberOfLines = 3
+        note.textAlignment = .center
+        bodyStack.addArrangedSubview(note)
+        let mask = UILabel()
+        mask.textColor = .secondaryLabel
+        mask.font = .systemFont(ofSize: 12)
+        mask.textAlignment = .center
+        mask.text = "Enter your Sarvam API key (\(sarvamKeyDraft.count))"
+        sarvamKeyMask = mask
+        bodyStack.addArrangedSubview(mask)
+        let chars = sarvamKeyPage == 0 ? ["qwertyuiop", "asdfghjkl", "zxcvbnm-_"] : sarvamKeyPage == 1 ? ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM-_"] : ["1234567890", "!@#$%^&*()", "+=.,:/?~|"]
+        for line in chars {
+            bodyStack.addArrangedSubview(row(line.map { c in key(String(c)) { [weak self] in
+                guard let self, self.sarvamKeyEditing, self.sarvamKeyDraft.utf8.count < 512 else { return }
+                self.sarvamKeyDraft.append(c)
+                self.sarvamKeyMask?.text = "Key entered: \(self.sarvamKeyDraft.count) characters"
+            } }, height: 27, equal: true))
+        }
+        let page = key("Aa / 123", special: true) { [weak self] in
+            guard let self else { return }; self.sarvamKeyPage = (self.sarvamKeyPage + 1) % 3; self.show(.voice)
+        }
+        let back = key("Delete", special: true) { [weak self] in
+            guard let self, !self.sarvamKeyDraft.isEmpty else { return }
+            self.sarvamKeyDraft.removeLast(); self.sarvamKeyMask?.text = "Key entered: \(self.sarvamKeyDraft.count) characters"
+        }
+        let save = key("Save & enable", special: true) { [weak self] in
+            guard let self else { return }
+            guard SarvamKeyStore.save(self.sarvamKeyDraft) else { self.sarvamKeyMask?.text = "Keychain unavailable or invalid key"; return }
+            UserDefaults.standard.set(true, forKey: "sarvam-consented-v1")
+            self.cancelSarvamKey()
+        }
+        let cancel = key("Cancel", special: true) { [weak self] in self?.cancelSarvamKey() }
+        bodyStack.addArrangedSubview(row([page, back, save, cancel], height: 32, equal: false))
+        if SarvamKeyStore.load() != nil {
+            bodyStack.addArrangedSubview(row([key("Remove stored key", special: true) { [weak self] in
+                guard SarvamKeyStore.remove() else { self?.sarvamKeyMask?.text = "Could not remove key"; return }
+                UserDefaults.standard.removeObject(forKey: "sarvam-consented-v1")
+                self?.cancelSarvamKey()
+            }], height: 25, equal: true))
+        }
     }
 
     private func stopVoice() {
@@ -949,7 +1027,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func show(_ newPanel: Panel) {
-        if panel == .voice && newPanel != .voice { stopVoice() }
+        if panel == .voice && newPanel != .voice { stopVoice(); sarvamKeyDraft.removeAll(keepingCapacity: false); sarvamKeyEditing = false }
         activeSpaceButton?.cancelInput()
         activeSpaceButton = nil
         stopDeleting()
