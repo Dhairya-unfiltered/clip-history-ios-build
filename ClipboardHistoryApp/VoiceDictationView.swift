@@ -9,6 +9,8 @@ final class VoiceRecorder: ObservableObject {
     @Published private(set) var processing = false
     @Published private(set) var requestingPermission = false
     @Published private(set) var status = "Ready"
+    @Published private(set) var permissionGranted = false
+    @Published private(set) var permissionDenied = false
 
     private let webVoice = KeyboardVoiceWASM(maximumFrames: 480000)
     private weak var surface: UIView?
@@ -34,10 +36,24 @@ final class VoiceRecorder: ObservableObject {
         }
     }
 
+    func refreshPermission() {
+        let permission: AVAudioSession.RecordPermission = AVAudioSession.sharedInstance().recordPermission
+        permissionGranted = permission == .granted
+        permissionDenied = permission == .denied
+    }
+
+    /// First-time setup is independent of dictation: no audio is recorded.
+    func enableMicrophone() { requestPermission(recordAfterGrant: false) }
+
     func start() {
         guard !busy else { return }
         guard hasModel else { status = "Offline voice assets missing. Reinstall the full IPA."; return }
         guard surface?.window != nil else { status = "Voice panel not ready. Tap Record again."; return }
+        requestPermission(recordAfterGrant: true)
+    }
+
+    private func requestPermission(recordAfterGrant: Bool) {
+        guard !busy else { return }
         requestingPermission = true
         status = "Checking microphone permission…"
         generation = UUID()
@@ -46,8 +62,11 @@ final class VoiceRecorder: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self, self.generation == token else { return }
                 self.requestingPermission = false
-                if allowed { self.beginRecording() }
-                else { self.status = "Enable ClipHistory in Settings → Privacy & Security → Microphone." }
+                self.refreshPermission()
+                if allowed {
+                    if recordAfterGrant { self.beginRecording() }
+                    else { self.status = "Microphone enabled. Return to your keyboard and tap its mic." }
+                } else { self.status = "Enable ClipHistory in Settings → Privacy & Security → Microphone." }
             }
         }
         if #available(iOS 17.0, *) {
@@ -263,6 +282,21 @@ struct VoiceDictationView: View {
                     Text("English · Hinglish · Gujlish")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    if !model.permissionGranted {
+                        Button {
+                            if model.permissionDenied {
+                                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                            } else { model.enableMicrophone() }
+                        } label: {
+                            Label(model.permissionDenied ? "Open microphone settings" : "Enable microphone", systemImage: "mic.badge.plus")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.requestingPermission)
+                        Text("One-time setup for the keyboard. No recording starts when you enable access.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     HStack(spacing: 12) {
                         Button {
                             if model.recording { model.stop() } else { model.start() }
@@ -273,7 +307,7 @@ struct VoiceDictationView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(model.recording ? .red : .accentColor)
-                        .disabled(model.processing || model.requestingPermission || !model.hasModel)
+                        .disabled(model.processing || model.requestingPermission || !model.hasModel || !model.permissionGranted)
                         if model.busy {
                             Button("Cancel") { model.cancel() }
                                 .buttonStyle(.bordered)
@@ -316,8 +350,10 @@ struct VoiceDictationView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { model.cancel(); dismiss() } } }
         }
+        .onAppear { model.refreshPermission() }
         .onChange(of: scenePhase) { phase in
             if phase == .background { model.cancel() }
+            if phase == .active { model.refreshPermission() }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notice in
             let raw = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
