@@ -1,0 +1,24 @@
+name: IndicFlex installer smoke
+on:
+  push:
+    branches: [voice-interaction-fix]
+    paths: ['scripts/prepare-indicflex-manifest.py','ClipboardHistoryApp/IndicFlexInstaller.swift','Tests/IndicFlexInstallerTests.swift','.github/workflows/indicflex-installer-smoke.yml']
+jobs:
+  smoke:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/prepare-indicflex-manifest.py
+      - run: swiftc ClipboardHistoryApp/IndicFlexInstaller.swift Tests/IndicFlexInstallerTests.swift -o /tmp/installer-tests && /tmp/installer-tests ClipboardHistoryApp/IndicFlexResources/IndicFlexManifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IndicFlexVerifiedManifest
+          path: ClipboardHistoryApp/IndicFlexResources/
+      - run: |
+          cat ClipboardHistoryApp/IndicFlexResources/IndicFlexManifest.json
+          brew install xcodegen
+          mkdir -p VoiceWASMAssets
+          touch VoiceWASMAssets/.keep
+          xcodegen generate
+          xcodebuild -project ClipboardHistory.xcodeproj -scheme ClipboardHistory -configuration Debug -sdk iphoneos -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO build > /tmp/build.log 2>&1 || { tail -120 /tmp/build.log; exit 1; }
+          tail -10 /tmp/build.log
