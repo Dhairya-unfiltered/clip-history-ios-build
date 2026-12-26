@@ -76,8 +76,12 @@ async function main(){
    assert.ok(messages[0].text.trim().length>0);
    assert.doesNotMatch(messages[0].text,/memory access out of bounds/);
    if(name==="real-en0"){
-     assert.equal(messages[0].type,"review");
-     assert.match(messages[0].reason,/Review before inserting/);
+     assert.equal(messages[0].type,"result");
+     assert.equal(messages[0].text,"no experience");
+   }
+   if(name==="real-en3"){
+     assert.equal(messages[0].type,"result");
+     assert.equal(messages[0].text,"they have a multiple product of the same catalogue");
    }
    if(name==="real-en4"){
      assert.equal(messages[0].type,"result");
