@@ -32,9 +32,9 @@ Use a clean test selection first. Never test with passwords or confidential clip
 - Real voice tests require the user's own key and available credits. In Notes, tap mic, wait for Listening, speak, tap ✓, and verify final Roman-script output inserts once at current unchanged cursor. Mixed English/Hindi/Gujarati can be tested only on a real network with consent. Cancel or change input during recording/processing: never insert stale text. Airplane mode, rejected key, exhausted credits and network failure must fail cleanly without automatic retries or alternate providers.
 - App Voice uses the same Sarvam stream; explicit review/send/Paste remains for app fallback. Actual keyboard microphone and response latency need physical iPhone testing.
 
-## Floating media safety (physical iPhone required)
+## Floating clipboard priority (physical iPhone required)
 
-- Start Hotstar/another video in its own PiP, including muted playback. Open ClipHistory and tap Start floating capture: if AVKit reports unavailable, keep the other window and show a retry message; never automatically activate compatibility playback.
-- Start media audio in another app. Try ClipHistory Start; do not change or activate a nonmixable session or take over primary audio. Existing media must keep playing.
-- Close all other playback, then explicit Start. If normal readiness is false, use the warned compatibility option only after closing other windows; verify it opens and stops without leaving a session active. A normal ready start must work without explicit audio activation.
-- Start ClipHistory capture with media stopped, switch to a video app and start video. iOS permits only one PiP; never promise simultaneous PiP. If the OS interrupts or suspends the clipboard window, it stops/pauses, preserves the batch, and does not auto-resume or take back media. Clipboard/keyboard behavior remains available as before.
+- Start Hotstar/another video and tap ClipHistory Start. Start attempts immediately; if AVKit is already ready, it does not activate a separate playback audio session. If readiness is false, ClipHistory uses mixable playback and bounded readiness. iOS can still decline or replace an existing PiP window; do not promise two windows.
+- If the floating clipboard does start, confirm media playback remains mixed where iOS permits. ClipHistory never requests ducking or explicit audio interruption. Starting ClipHistory is the user's priority action, so iOS may interrupt another video.
+- Stop floating capture: only a playback session explicitly activated by this attempt is deactivated, with notification to others. Previously captured batch remains intact. 
+- When iOS interrupts/suspends the clipboard PiP, stop/pause capture without auto-resume, preserve the saved clips, and allow a fresh explicit Start attempt. Clipboard/keyboard behavior remains available as before.

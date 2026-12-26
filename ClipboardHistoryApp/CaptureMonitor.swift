@@ -11,7 +11,6 @@ final class CaptureMonitor: NSObject, ObservableObject {
     @Published private(set) var isActive = false
     @Published private(set) var isPossible = false
     @Published private(set) var isStarting = false
-    @Published private(set) var compatibilityAvailable = false
     @Published private(set) var pausedForMedia = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var transferPrepared = false
@@ -137,7 +136,6 @@ final class CaptureMonitor: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.controller === object else { return }
                 self.isPossible = object.isPictureInPicturePossible
-                if self.isPossible { self.compatibilityAvailable = false }
             }
         }
         renderFrame()
@@ -152,7 +150,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
         updateTimer()
     }
 
-    func togglePiP(compatibilityConfirmed: Bool = false) {
+    func togglePiP() {
         guard !isStarting else { return }
         if isActive {
             controller?.stopPictureInPicture()
@@ -180,48 +178,19 @@ final class CaptureMonitor: NSObject, ObservableObject {
             errorMessage = "Return to ClipHistory before starting the floating window."
             return
         }
+        // Explicit Start gives ClipHistory priority. Prefer the direct AVKit
+        // path when it is already possible; otherwise use the mixable playback
+        // session needed by older iOS readiness, even if other media is playing.
+        // iOS alone decides which PiP window can be presented.
         let audio = AVAudioSession.sharedInstance()
-        compatibilityAvailable = false
-        // The user is asking for our floating clipboard, not to take over a currently
-        // visible media window. AVKit owns this decision; another PiP may be silent.
-        guard !audio.secondaryAudioShouldBeSilencedHint else {
-            errorMessage = "Another app is playing primary audio. Leave its media running and try again after it stops."
-            return
-        }
-        if audio.isOtherAudioPlaying && !audio.categoryOptions.contains(.mixWithOthers) {
-            errorMessage = "Another app is playing audio. To avoid interrupting it, try floating capture after playback stops."
-            return
-        }
-        // When AVKit is ready, start without activating audio. Configure the
-        // documented mixable playback category only when no other audio plays
-        // and readiness or a nonmixable category requires it. This protects
-        // media that may start after the floating clipboard has opened.
-        if !audio.isOtherAudioPlaying && (!pip.isPictureInPicturePossible || !audio.categoryOptions.contains(.mixWithOthers)) {
-            do { try configureMixablePlayback(audio) }
-            catch { errorMessage = "Could not prepare floating playback. Try again after other media stops."; return }
-        }
-        if !pip.isPictureInPicturePossible && !compatibilityConfirmed {
-            compatibilityAvailable = !audio.isOtherAudioPlaying && !audio.secondaryAudioShouldBeSilencedHint
-            errorMessage = "Picture in Picture is unavailable. Close any other floating video and retry. iOS allows only one PiP window."
-            // Category configuration is not session activation. Leave the mixable
-            // category ready for a later explicit retry, without acquiring audio.
-            return
-        }
         if !pip.isPictureInPicturePossible {
-            // This is a separate, warned, user-confirmed compatibility attempt on
-            // older devices. We still refuse if any other audio is present.
-            guard compatibilityConfirmed,
-                  !audio.isOtherAudioPlaying, !audio.secondaryAudioShouldBeSilencedHint else {
-                errorMessage = "Compatibility start is unavailable while another app is playing audio."
-                return
-            }
             do {
                 try configureMixablePlayback(audio)
                 try audio.setActive(true)
                 ownsPlaybackActivation = true
             } catch {
                 releaseOwnedPlayback()
-                errorMessage = "Could not prepare compatibility playback. Your previous clips are kept."
+                errorMessage = "iOS could not activate floating playback. Try Start again."
                 return
             }
         }
@@ -233,7 +202,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
         startToken = UUID()
         pip.invalidatePlaybackState()
         renderFrame()
-        startWhenReady(pip, token: startToken, remaining: ownsPlaybackActivation ? 8 : 0)
+        startWhenReady(pip, token: startToken, remaining: ownsPlaybackActivation ? 24 : 0)
     }
 
     private func configureMixablePlayback(_ audio: AVAudioSession) throws {
@@ -247,12 +216,6 @@ final class CaptureMonitor: NSObject, ObservableObject {
     private func startWhenReady(_ pip: AVPictureInPictureController, token: UUID, remaining: Int) {
         guard isStarting, controller === pip, startToken == token else { return }
         guard foreground else { finishStartFailure("Return to ClipHistory before starting the floating window."); return }
-        let audio = AVAudioSession.sharedInstance()
-        guard !audio.secondaryAudioShouldBeSilencedHint,
-              !ownsPlaybackActivation || !audio.isOtherAudioPlaying else {
-            finishStartFailure("Other media is playing. ClipHistory will not take over its audio.")
-            return
-        }
         if pip.isPictureInPicturePossible {
             // Exactly one request on this explicit attempt. No automatic restart.
             pip.startPictureInPicture()
@@ -266,7 +229,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
                 self?.startWhenReady(pip, token: token, remaining: remaining - 1)
             }
         } else {
-            finishStartFailure("Picture in Picture remains unavailable. Close other floating videos and retry later.")
+            finishStartFailure("iOS still cannot open floating capture. Tap Start to retry; another PiP window may need to close.")
         }
     }
 
@@ -291,7 +254,6 @@ final class CaptureMonitor: NSObject, ObservableObject {
         startToken = UUID()
         isStarting = false
         playing = false
-        compatibilityAvailable = false
         errorMessage = message
         releaseOwnedPlayback()
         updateTimer()
@@ -304,9 +266,9 @@ final class CaptureMonitor: NSObject, ObservableObject {
         pausedForMedia = true
         playing = false
         startToken = UUID()
-        errorMessage = "Floating capture stopped for other audio. Retry when playback ends."
+        errorMessage = "iOS interrupted floating capture. Tap Start to try again."
         if isActive { controller?.stopPictureInPicture() }
-        else { finishStartFailure("Other audio interrupted floating capture. Retry when playback ends.") }
+        else { finishStartFailure("iOS interrupted floating capture. Tap Start to try again.") }
     }
 
     private func updateTimer() {
@@ -317,7 +279,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
                     if self.controller?.isPictureInPictureSuspended == true {
                         self.playing = false
                         self.pausedForMedia = true
-                        self.errorMessage = "iOS suspended floating capture. Close the window and retry when other media ends."
+                        self.errorMessage = "iOS suspended floating capture. Stop and tap Start to try again."
                         self.controller?.invalidatePlaybackState()
                     } else { self.captureIfChanged() }
                 }
@@ -532,14 +494,14 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
         guard controller === pictureInPictureController else { return }
         isActive = false
         updateTimer()
-        finishStartFailure("iOS could not start floating capture. Keep other media open and try again after it stops.")
+        finishStartFailure("iOS could not start floating capture. Tap Start to retry; iOS may require the other PiP window to close.")
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
         if playing && !self.playing {
-            if pausedForMedia || pictureInPictureController.isPictureInPictureSuspended || AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint {
+            if pausedForMedia || pictureInPictureController.isPictureInPictureSuspended {
                 self.playing = false
                 pausedForMedia = true
-                errorMessage = "Floating capture paused for other media. Stop and retry in ClipHistory when playback ends."
+                errorMessage = "iOS paused floating capture. Stop and tap Start to try again."
                 pictureInPictureController.invalidatePlaybackState()
                 return
             }

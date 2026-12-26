@@ -32,7 +32,6 @@ struct ContentView: View {
     @State private var showEmojiShortcuts = false
     @State private var confirmSend = false
     @State private var confirmClear = false
-    @State private var confirmCompatibility = false
     @State private var batchPage = 0
     @State private var showVoice = false
     @State private var micPermission = ClipMicAccess.current
@@ -90,12 +89,6 @@ struct ContentView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Open the ClipHistory keyboard before copying anything else to import the prepared local transfer.")
-            }
-            .confirmationDialog("Try compatibility start?", isPresented: $confirmCompatibility, titleVisibility: .visible) {
-                Button("Start after closing other videos") { monitor.togglePiP(compatibilityConfirmed: true) }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Only try this after closing other PiP windows and stopping playback. Activating a mixable playback session may still interrupt media on some iOS versions.")
             }
             .confirmationDialog("Clear saved capture batch?", isPresented: $confirmClear, titleVisibility: .visible) {
                 Button("Clear saved batch", role: .destructive) { monitor.clearSession(); batchPage = 0 }
@@ -158,9 +151,6 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(monitor.isStarting)
-            if monitor.compatibilityAvailable && !monitor.isActive && !monitor.isStarting {
-                Button("Try compatibility start") { confirmCompatibility = true }.buttonStyle(.bordered)
-            }
             if let message = monitor.errorMessage {
                 Text(message).font(.footnote).foregroundStyle(.secondary)
             }
