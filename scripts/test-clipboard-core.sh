@@ -19,3 +19,6 @@ swiftc -O Shared/KeyboardInteractionRules.swift Shared/KeyboardTypingRules.swift
 "$TMP_DIR/interaction-tests"
 swiftc Shared/ClipboardCore.swift KeyboardExtension/HistoryStore.swift ClipboardHistoryApp/FloatingCaptureSession.swift Tests/FloatingCaptureTests.swift -lsqlite3 -o "$TMP_DIR/floating-tests"
 "$TMP_DIR/floating-tests"
+
+# Wire cryptography and bounded payload checks. Physical iPhone/PiP proof is separate.
+bash scripts/test-local-clip-sync.sh

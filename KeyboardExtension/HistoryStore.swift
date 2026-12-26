@@ -327,6 +327,7 @@ final class HistoryStore {
         }
     }
     private func merge(_ item: HistoryItem, recopy: Bool) throws {
+        if LocalClipPairing.decode(item.text) != nil { return }
         #if os(iOS)
         if SarvamKeyStore.matchesSavedKey(item.text) { return }
         #endif
@@ -451,6 +452,7 @@ final class HistoryStore {
     }
     private func captureWork(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
+        if LocalClipPairing.decode(text) != nil { return true }
         #if os(iOS)
         if SarvamKeyStore.matchesSavedKey(text) { return true }
         #endif

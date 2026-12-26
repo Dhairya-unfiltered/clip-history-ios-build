@@ -29,6 +29,29 @@ import Foundation
         require(store.load().batch == batch, "Atomic session reload matches")
         require(defaults.object(forKey: FloatingCaptureStore.sessionKey) == nil, "No session payload stored in UserDefaults")
 
+        // An acknowledged snapshot must not discard copies made after the request.
+        let oldSent = batch.items
+        let recopyAt = Date().addingTimeInterval(60)
+        var concurrent = try batch.capturing("é", at: recopyAt)
+        concurrent = try concurrent.capturing("new while syncing")
+        let pending = concurrent.acknowledging(oldSent)
+        require(pending.items.count == 2 && pending.items.contains { $0.text == "new while syncing" },
+                "Acknowledgement preserves newer copies")
+        require(pending.items.contains { $0.id == first && $0.capturedAt == recopyAt },
+                "Recopy retains identity but newer date is not acknowledged")
+        require(pending.acknowledging(oldSent) == pending, "Duplicate acknowledgement is idempotent")
+        let drained = batch.acknowledging(batch.items)
+        require(drained.items.isEmpty, "Exact successfully imported batch retires")
+        try store.save(pending)
+        require(store.load().batch == pending, "Remaining outbox persists after acknowledgement")
+        try store.save(batch)
+
+        let pairing = LocalClipPairing.encode(Data(repeating: 0x24, count: 32))
+        let localHistory = HistoryStore(defaults: defaults, fileURL: root.appendingPathComponent("history.json"))
+        require(localHistory.capture(pairing) && localHistory.items.isEmpty, "Pairing token never enters keyboard history")
+        require(localHistory.importHistory([HistoryItem(id: UUID(), text: pairing, capturedAt: Date())]) &&
+                localHistory.items.isEmpty, "Imported pairing token never enters keyboard history")
+
         var full = FloatingCaptureBatch()
         for i in 0..<FloatingCaptureBatch.maximumItems { full = try full.capturing("clip-\(i)") }
         do {
