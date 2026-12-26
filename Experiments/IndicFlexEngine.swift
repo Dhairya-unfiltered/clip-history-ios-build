@@ -107,6 +107,7 @@ actor IndicFlexEngine {
         let enc = try encoder.prediction(from: features(["features": try require(pre,"processed"), "features_length":try require(pre,"processed_length")]))
         let context = try require(enc,"encoder")
         let n = min(188,max(1,try require(enc,"encoder_length")[0].intValue))
+        print("ENCODER DEBUG",samples.count,try require(pre,"processed_length")[0].intValue,n,context.shape)
         let cross = try array([1,1,1,188], .float16, value: -10000)
         for i in 0..<n { cross[i] = 0 }
         let state = step.makeState()
@@ -143,10 +144,18 @@ actor IndicFlexEngine {
         let remaining = [chosen,chosen,5,9,selected=="en" ? 11 : 10,13,15]
         var logits = lid
         for (i,id) in remaining.enumerated() { logits = try feed(id,at:i+3) }
+        // Compare the converter's fused prompt to the incremental prefix.
+        let promptIds = try array([1,10], .int32)
+        for (j,id) in (prefix+remaining).enumerated() { promptIds[j] = NSNumber(value:id) }
+        _ = try fill.prediction(from: features(["encoder":halfContext]), using:state)
+        let promptOut = try prompt.prediction(from: features(["prompt_ids":promptIds,"cross_mask":cross]), using:state)
+        let directLogits = try require(promptOut,"logits")
+        print("PROMPT DEBUG","step",argmax(logits),"fused",argmax(directLogits))
+        logits = directLogits
         var generated: [String] = []
         for i in 10..<255 {
             let next = argmax(logits)
-            if next == 3 { break }
+            if next == 3 { print("EOS DEBUG",i); break }
             if let piece=vocab[String(next)], !piece.hasPrefix("<|") { generated.append(piece) }
             logits = try feed(next,at:i)
         }
