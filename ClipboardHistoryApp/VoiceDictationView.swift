@@ -272,11 +272,14 @@ struct VoiceDictationView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = VoiceRecorder()
+    @State private var showSarvam = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    Button { showSarvam = true } label: { Label("Sarvam cloud voice", systemImage: "waveform").frame(maxWidth: .infinity) }
+                        .buttonStyle(.borderedProminent).disabled(model.busy || !model.permissionGranted)
                     Label("Auto language · Offline", systemImage: "waveform")
                         .font(.headline)
                     Text("English · Hinglish · Gujlish")
@@ -350,6 +353,7 @@ struct VoiceDictationView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { model.cancel(); dismiss() } } }
         }
+        .sheet(isPresented: $showSarvam) { SarvamAppVoiceView() }
         .onAppear { model.refreshPermission() }
         .onChange(of: scenePhase) { phase in
             if phase == .background { model.cancel() }
