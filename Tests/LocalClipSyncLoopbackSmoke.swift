@@ -40,6 +40,7 @@ import Foundation
         }, acknowledge: { clips in
             ackCount += 1
             batch = batch.acknowledging(clips)
+            return true
         }, unavailable: { unavailable = true })
         RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         require(!unavailable, "Loopback listener started")

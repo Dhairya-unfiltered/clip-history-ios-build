@@ -391,7 +391,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
             return Array(self.committedBatch.items.suffix(LocalClipSyncWire.maxItems).reversed())
         }, acknowledge: { [weak self] clips in
             guard let self, self.localSyncGeneration == generation, self.localSyncAvailableNow(),
-                  !self.hasUnreadableSession, !clips.isEmpty else { return }
+                  !self.hasUnreadableSession else { return false }
+            if clips.isEmpty { return true }
             // Client sends this only after importHistoryAsync actually succeeds.
             do {
                 try self.commit(self.committedBatch.acknowledging(clips), allowRecovery: true)
@@ -402,8 +403,10 @@ final class CaptureMonitor: NSObject, ObservableObject {
                     self.errorMessage = nil
                 }
                 self.renderFrame()
+                return true
             } catch {
                 self.localSyncNotice = "Keyboard received clips. Pending confirmation kept for safe retry."
+                return false
             }
         }, unavailable: { [weak self] in
             guard let self, self.localSyncGeneration == generation else { return }

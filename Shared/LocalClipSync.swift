@@ -56,7 +56,7 @@ enum LocalClipSyncWire {
     static let host = NWEndpoint.Host.ipv4(.loopback)
 
     enum Failure: Error { case invalid, tooLarge }
-    enum Role: String { case request, batch, ack }
+    enum Role: String { case request, batch, ack, receipt }
     static func sessionKey(pair: Data, challenge: Data) throws -> SymmetricKey {
         guard pair.count == 32, challenge.count == 32 else { throw Failure.invalid }
         return HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: pair),
@@ -175,7 +175,7 @@ final class LocalClipSyncServer {
     private var channel: ClipSyncChannel?
     private var generation = UUID()
     func start(pair: Data, pending: @escaping () -> [HistoryItem],
-               acknowledge: @escaping ([HistoryItem]) -> Void, unavailable: @escaping () -> Void) {
+               acknowledge: @escaping ([HistoryItem]) -> Bool, unavailable: @escaping () -> Void) {
         queue.async {
             self.stopWork()
             guard pair.count == 32 else { return }
@@ -215,8 +215,14 @@ final class LocalClipSyncServer {
                                         channel.send(sealed) {
                                             channel.read(limit: 256) { ack in
                                                 guard (try? LocalClipSyncWire.open(ack, key: key, role: .ack)) == Data("durable".utf8) else { channel.close(); return }
-                                                DispatchQueue.main.async { acknowledge(clips) }
-                                                channel.close()
+                                                DispatchQueue.main.async {
+                                                    let saved = acknowledge(clips)
+                                                    self.queue.async {
+                                                        guard self.generation == token, self.channel === channel else { return }
+                                                        guard saved, let receipt = try? LocalClipSyncWire.seal(Data("retired".utf8), key: key, role: .receipt) else { channel.close(); return }
+                                                        channel.send(receipt) { channel.close() }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -275,8 +281,14 @@ final class LocalClipSyncClient {
                                     self.queue.async {
                                         guard self.generation == token, self.channel === transport else { return }
                                         guard ok, let ack = try? LocalClipSyncWire.seal(Data("durable".utf8), key: key, role: .ack) else { transport.close(); return }
-                                        didImport = true
-                                        transport.send(ack) { transport.close() }
+                                        transport.send(ack) {
+                                            // A receipt confirms the app actually saved its retired outbox.
+                                            // If the connection is lost before receipt, retry is idempotent.
+                                            transport.read(limit: 256) { receipt in
+                                                didImport = (try? LocalClipSyncWire.open(receipt, key: key, role: .receipt)) == Data("retired".utf8)
+                                                transport.close()
+                                            }
+                                        }
                                     }
                                 }
                             }
