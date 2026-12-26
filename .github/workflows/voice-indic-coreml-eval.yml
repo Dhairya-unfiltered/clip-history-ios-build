@@ -111,7 +111,7 @@ jobs:
           /tmp/hf/bin/python - <<'PY'
           from huggingface_hub import snapshot_download,model_info
           repo="simple-voice/indic-transcribe-flex-coreml"
-          rev=model_info(repo).sha
+          rev="9fd3d003b999fad572aeb1d54c5f954118d9c63d"
           print("MODEL REVISION",rev,flush=True)
           snapshot_download(repo,revision=rev,local_dir="benchmark/flex",allow_patterns=["Preprocessor.mlmodelc/*","EncoderInt4.mlmodelc/*","DecoderKV.mlmodelc/*","vocab.json","metadata.json","NOTICE.md","Indic_Open_Model_License.md"])
           PY
@@ -128,10 +128,14 @@ jobs:
                   for name in names {
                       let file = dir.appendingPathComponent(name+".pcm")
                       guard let raw = try? Data(contentsOf:file) else { continue }
-                      let samples = raw.withUnsafeBytes { ptr in
-                          (0..<raw.count/2).map { i in
-                              Float(Int16(bitPattern:UInt16(ptr[i*2]) | (UInt16(ptr[i*2+1])<<8))) / 32768
-                          }
+                      var samples: [Float] = []
+                      samples.reserveCapacity(raw.count/2)
+                      let bytes = [UInt8](raw)
+                      for i in stride(from:0,to:bytes.count-1,by:2) {
+                          let low = UInt16(bytes[i])
+                          let high = UInt16(bytes[i+1]) << 8
+                          let sample = Int16(bitPattern: low | high)
+                          samples.append(Float(sample)/32768)
                       }
                       let ref = (try? String(contentsOf:dir.appendingPathComponent(name+".txt"),encoding:.utf8)) ?? ""
                       for lang in [nil, name.contains("gu") ? "gu" : name.contains("hi") ? "hi" : "en"] as [String?] {
