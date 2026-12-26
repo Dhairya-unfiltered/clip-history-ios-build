@@ -26,8 +26,11 @@ targets:
       - path: Shared/EmojiCatalog.swift
       - path: Shared/VoiceTransfer.swift
       - path: Shared/VoiceText.swift
+      - path: Shared/SarvamKeyStore.swift
       - path: Shared/WordDictionaryTransfer.swift
       - path: KeyboardExtension/KeyboardVoiceWASM.swift
+      - path: KeyboardExtension/KeyboardVoiceSession.swift
+      - path: KeyboardExtension/SarvamVoiceStream.swift
       - path: SharedResources/EmojiCatalog.json
         buildPhase: resources
       - path: SharedResources/UNICODE-LICENSE.txt
@@ -59,6 +62,7 @@ targets:
       - path: Shared/EmojiCatalog.swift
       - path: Shared/VoiceTransfer.swift
       - path: Shared/VoiceText.swift
+      - path: Shared/SarvamKeyStore.swift
       - path: Shared/WordDictionaryTransfer.swift
       - path: SharedResources/EmojiCatalog.json
         buildPhase: resources
