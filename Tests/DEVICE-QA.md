@@ -31,3 +31,10 @@ Use a clean test selection first. Never test with passwords or confidential clip
 - With a synthetic test key only, open setup, paste/save it, inspect history: exact matching prior stored clip is removed; other clips preserved; no key in learned words or host field. Test separate free-signing app and keyboard stores. Do not copy credentials while PiP capture is active.
 - Real voice tests require the user's own key and available credits. In Notes, tap mic, wait for Listening, speak, tap ✓, and verify final Roman-script output inserts once at current unchanged cursor. Mixed English/Hindi/Gujarati can be tested only on a real network with consent. Cancel or change input during recording/processing: never insert stale text. Airplane mode, rejected key, exhausted credits and network failure must fail cleanly without automatic retries or alternate providers.
 - App Voice uses the same Sarvam stream; explicit review/send/Paste remains for app fallback. Actual keyboard microphone and response latency need physical iPhone testing.
+
+## Floating media safety (physical iPhone required)
+
+- Start Hotstar/another video in its own PiP, including muted playback. Open ClipHistory and tap Start floating capture: if AVKit reports unavailable, keep the other window and show a retry message; never automatically activate compatibility playback.
+- Start media audio in another app. Try ClipHistory Start; do not change or activate a nonmixable session or take over primary audio. Existing media must keep playing.
+- Close all other playback, then explicit Start. If normal readiness is false, use the warned compatibility option only after closing other windows; verify it opens and stops without leaving a session active. A normal ready start must work without explicit audio activation.
+- Start ClipHistory capture with media stopped, switch to a video app and start video. iOS permits only one PiP; never promise simultaneous PiP. If the OS interrupts or suspends the clipboard window, it stops/pauses, preserves the batch, and does not auto-resume or take back media. Clipboard/keyboard behavior remains available as before.

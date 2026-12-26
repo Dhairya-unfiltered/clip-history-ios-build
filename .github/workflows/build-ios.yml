@@ -2,6 +2,11 @@ name: Build iOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      simulator_smoke:
+        description: 'Also run independent keyboard simulator regression'
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -14,7 +19,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
 
     steps:
@@ -49,3 +54,22 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  keyboard-simulator:
+    name: Actual keyboard simulator regression (optional)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.simulator_smoke }}
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash scripts/test-keyboard-ui.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Keyboard-simulator-evidence
+          path: |
+            build/keyboard-ui/KeyboardStartup.xcresult
+            build/keyboard-ui/*.log
+            build/keyboard-ui/*.png
+          if-no-files-found: warn
+          retention-days: 7
