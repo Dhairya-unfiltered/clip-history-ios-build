@@ -36,7 +36,7 @@ enum CloudVoiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .consentRequired: return "Choose Cloud voice and confirm before recording."
-        case .freeUnavailable: return "Free cloud voice is unavailable. No paid request was started."
+        case .freeUnavailable: return "Free cloud voice is unavailable. Nothing inserted."
         case .network: return "Cloud voice connection failed. Nothing inserted."
         case .overloaded: return "Network too slow for live voice. Nothing inserted."
         case .timeout: return "Cloud voice timed out. Nothing inserted."
