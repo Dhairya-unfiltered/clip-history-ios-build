@@ -32,6 +32,7 @@ struct ContentView: View {
     @State private var showEmojiShortcuts = false
     @State private var confirmSend = false
     @State private var confirmClear = false
+    @State private var confirmCompatibility = false
     @State private var batchPage = 0
     @State private var showVoice = false
     @State private var micPermission = ClipMicAccess.current
@@ -90,6 +91,12 @@ struct ContentView: View {
             } message: {
                 Text("Open the ClipHistory keyboard before copying anything else to import the prepared local transfer.")
             }
+            .confirmationDialog("Try compatibility start?", isPresented: $confirmCompatibility, titleVisibility: .visible) {
+                Button("Start after closing other videos") { monitor.togglePiP(compatibilityConfirmed: true) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Only try this after closing other PiP windows and stopping playback. Activating a mixable playback session may still interrupt media on some iOS versions.")
+            }
             .confirmationDialog("Clear saved capture batch?", isPresented: $confirmClear, titleVisibility: .visible) {
                 Button("Clear saved batch", role: .destructive) { monitor.clearSession(); batchPage = 0 }
                 Button("Cancel", role: .cancel) {}
@@ -134,7 +141,7 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(monitor.isStarting ? "Starting…" : monitor.isActive ? (monitor.requiresBatchAction ? "Capture paused" : "Capture active") : "Capture off")
+                    Text(monitor.isStarting ? "Starting…" : monitor.isActive ? ((monitor.requiresBatchAction || monitor.pausedForMedia) ? "Capture paused" : "Capture active") : "Capture off")
                         .font(.headline)
                     Text("Collect copied items while the floating window is on.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -151,6 +158,9 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(monitor.isStarting)
+            if monitor.compatibilityAvailable && !monitor.isActive && !monitor.isStarting {
+                Button("Try compatibility start") { confirmCompatibility = true }.buttonStyle(.bordered)
+            }
             if let message = monitor.errorMessage {
                 Text(message).font(.footnote).foregroundStyle(.secondary)
             }
@@ -242,12 +252,12 @@ struct ContentView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Predictive text") {
-                    Text("The keyboard learns frequently typed individual words on your phone. Tap Suggestions when its suggestion bar is empty to manage or clear learning. No manual dictionary or sync is required.")
+                    Text("The keyboard learns frequently typed individual words on your phone. Long-press the suggestion strip to manage or clear learning. No manual dictionary or sync is required.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Privacy") {
                     Label("On-device storage", systemImage: "lock")
-                    Text("The main app captures only while floating capture is active. Full clipboard history lives in the keyboard. iOS may request clipboard permission and can restrict background capture; overwritten text cannot be recovered.")
+                    Text("The main app captures only while floating capture is active. Full clipboard history lives in the keyboard. iOS may request clipboard permission and can restrict background capture; overwritten text cannot be recovered. Voice uses Sarvam cloud only when you tap the microphone; your API key stays in your device’s private Keychain.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }

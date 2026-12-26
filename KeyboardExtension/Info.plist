@@ -21,7 +21,7 @@
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Record voice only when you tap the ClipHistory microphone to transcribe it offline.</string>
+	<string>Record your voice only when you tap the microphone; audio is sent to Sarvam for cloud transcription using your API key.</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>
