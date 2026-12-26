@@ -613,7 +613,7 @@ final class KeyboardViewController: UIInputViewController {
         guard textDocumentProxy.isSecureTextEntry != true else { showFailure("Voice typing is unavailable here."); return }
         if panel == .voice {
             if sarvamKeyEditing { cancelSarvamKey(); return }
-            if pendingVoice != nil { pendingVoice = nil; pendingVoiceReason = nil; beginVoice() }
+            if pendingVoice != nil { pendingVoice = nil; pendingVoiceReason = nil; beginVoice(forceOffline: !sarvamRecording) }
             else { voiceControlTapped() }
             return
         }
@@ -688,7 +688,8 @@ final class KeyboardViewController: UIInputViewController {
         switch voiceState {
         case .recording: voiceSession?.stop()
         case .starting, .processing: stopVoice(); updateVoiceState(.idle)
-        case .idle, .failed: beginVoice()
+        case .idle: beginVoice()
+        case .failed: beginVoice(forceOffline: !sarvamRecording)
         }
     }
 
@@ -760,7 +761,7 @@ final class KeyboardViewController: UIInputViewController {
             voiceControl?.setTitle(pendingVoice == nil ? "Sarvam Record" : "Insert", for: .normal)
         case .failed(let message):
             voiceStatus?.text = message
-            voiceControl?.setTitle("Retry", for: .normal)
+            voiceControl?.setTitle(sarvamRecording ? "Retry Sarvam" : "Retry Offline", for: .normal)
         }
         voiceButton.setImage(UIImage(systemName: state == .recording ? "stop.circle.fill" : "mic"), for: .normal)
         voiceButton.tintColor = state == .recording ? .systemRed : .label
