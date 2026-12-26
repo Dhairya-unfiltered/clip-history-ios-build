@@ -167,3 +167,9 @@ jobs:
           })().catch(e=>{console.error(e);process.exit(1)});
           JS
           node benchmark/compare-akshar.cjs
+          node Tests/ShrutiPageTest.cjs benchmark
+          swiftc -framework AppKit -framework WebKit Tests/ShrutiWebKitSmoke.swift -o benchmark/shruti-webkit
+          benchmark/shruti-webkit benchmark/english.pcm
+          benchmark/shruti-webkit benchmark/english-long.pcm paragraph
+          benchmark/shruti-webkit benchmark/mixed-gu.pcm review
+          benchmark/shruti-webkit benchmark/silence.pcm silence
