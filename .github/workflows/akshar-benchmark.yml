@@ -138,20 +138,20 @@ jobs:
             return row[b.length]/Math.max(1,a.length)
           }
           (async()=>{
-            for(const [name,file] of [['Shruti','VoiceAssets/shruti-hi.cact'],['Akshar-v4','benchmark/akshar-v4.cact']]){
+            for(const [name,file] of [['Shruti-hi','VoiceAssets/shruti-hi.cact'],['Shruti-gu','VoiceAssets/shruti-gu.cact']]){
               const M=await factory({wasmBinary:wasm,print:()=>{},printErr:()=>{}});
               const model=fs.readFileSync(file), ptr=M._malloc(model.length);M.HEAPU8.set(model,ptr);
               const status=M._needle_load(ptr,BigInt(model.length));M._free(ptr);
               assert(status>=0,M.UTF8ToString(M._needle_last_error()));
               assert(M._needle_models()&2);
               console.log('READY',name,model.length);
-              for(const filename of fs.readdirSync('benchmark').filter(n=>n.endsWith('.pcm')&&!n.includes('gu')).sort()){
+              for(const filename of fs.readdirSync('benchmark').filter(n=>n.endsWith('.pcm')).sort()){
                 const path='benchmark/'+filename,raw=fs.readFileSync(path),pcm=new Float32Array(raw.length/2);
                 for(let i=0;i<pcm.length;i++)pcm[i]=raw.readInt16LE(i*2)/32768;
                 const cap=Math.max(65536,Math.ceil(pcm.length/16000)*4096+16384),p=M._malloc(pcm.byteLength),out=M._malloc(cap);
                 M.HEAPU8.set(new Uint8Array(pcm.buffer),p);
                 const ref=fs.existsSync(path.replace('.pcm','.txt'))?fs.readFileSync(path.replace('.pcm','.txt'),'utf8').replace(/([\p{L}\p{M}]+)\(([A-Za-z][A-Za-z ]*)\)/gu,'$2'):'';
-                for(const language of ['auto',filename.includes('hi')?'hi':'en']){
+                for(const language of name==='Shruti-hi'?['auto','en']:['auto']){
                   const lp=language==='auto'?0:M._malloc(3);if(lp){M.HEAPU8[lp]=language.charCodeAt(0);M.HEAPU8[lp+1]=language.charCodeAt(1);M.HEAPU8[lp+2]=0}
                   M.HEAPU8.fill(0,out,out+cap);
                   const start=Date.now(),r=M._needle_transcribe(p,pcm.length,lp,0,1,out,cap),ms=Date.now()-start;
