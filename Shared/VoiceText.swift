@@ -16,39 +16,119 @@ enum VoiceLanguage: String, CaseIterable, Identifiable {
 
 /// Local text-only rendering. Does not load an ASR engine or retain audio.
 enum VoiceText {
-    /// Preserve words already written in Roman/Latin script, including accents,
-    /// spelling, names and English. Only transliterate Hindi/Gujarati runs.
-    /// A small exact native-word lexicon improves familiar chat spellings, and
-    /// ICU provides a non-generative fallback for unknown words.
+    /// Roman output is a contract, including when ICU transliteration or a host
+    /// grapheme boundary behaves differently on an iPhone. Preserve every
+    /// already-Latin character verbatim; turn Indic runs into ordinary chat
+    /// spelling with a deterministic Unicode-scalar mapping.
     static func romanize(_ text: String, language: VoiceLanguage) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"[\u0900-\u0963\u0971-\u097F]+|[\u0A80-\u0AE5\u0AF0-\u0AFF]+"#) else { return text }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        let result = NSMutableString(string: text)
-        for match in regex.matches(in: text, range: range).reversed() {
-            guard let swiftRange = Range(match.range, in: text) else { continue }
-            let word = String(text[swiftRange])
-            result.replaceCharacters(in: match.range, with: romanWord(word))
+        var output = ""
+        var run: [Unicode.Scalar] = []
+        var base: UInt32?
+        func flush() {
+            guard let script = base, !run.isEmpty else { return }
+            let word = String(String.UnicodeScalarView(run))
+            output += romanWord(word, base: script)
+            run.removeAll(keepingCapacity: true)
+            base = nil
         }
-        // Indic sentence marks are not part of the word matches.
-        return (result as String).replacingOccurrences(of: "।", with: ".")
-            .replacingOccurrences(of: "॥", with: ".")
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v == 0x0964 || v == 0x0965 || v == 0x0970 || v == 0x0AF0 { flush(); output += "."; continue }
+            if (0x0966...0x096F).contains(v) { flush(); output += String(v - 0x0966); continue }
+            if (0x0AE6...0x0AEF).contains(v) { flush(); output += String(v - 0x0AE6); continue }
+            let block: UInt32? = (0x0900...0x097F).contains(v) ? 0x0900 :
+                                 (0x0A80...0x0AFF).contains(v) ? 0x0A80 : nil
+            if let block = block {
+                if base != block { flush(); base = block }
+                run.append(scalar)
+            } else if base != nil && (v == 0x200C || v == 0x200D) {
+                // Joiners following Indic letters are shaping controls, not speech.
+                continue
+            } else {
+                flush()
+                output.unicodeScalars.append(scalar)
+            }
+        }
+        flush()
+        return output
     }
 
-    private static func romanWord(_ word: String) -> String {
-        if let known = casualRomanWords[word] { return known }
-        guard var roman = word.applyingTransform(.toLatin, reverse: false) else { return word }
-        // ICU scholarly long a is often typed aa in ordinary Hindi/Gujarati
-        // chats; retain it, and preserve the other Latin spelling choices.
-        roman = roman.replacingOccurrences(of: "ā", with: "aa")
-        roman = roman.applyingTransform(.stripDiacritics, reverse: false) ?? roman
-        // A bare final consonant usually has no spoken schwa in these languages.
-        if let scalar = word.unicodeScalars.last,
-           ((0x0915...0x0939).contains(scalar.value) || (0x0A95...0x0AB9).contains(scalar.value)),
-           roman.hasSuffix("a"), !roman.hasSuffix("aa") {
-            roman.removeLast()
+    static func hasNativeScript(_ text: String) -> Bool {
+        text.unicodeScalars.contains {
+            (0x0900...0x097F).contains($0.value) || (0x0A80...0x0AFF).contains($0.value)
         }
-        return roman.isEmpty ? word : roman
     }
+
+    private static func romanWord(_ word: String, base: UInt32) -> String {
+        let normalized = word.precomposedStringWithCanonicalMapping
+        if let known = casualRomanWords[normalized] ?? casualRomanWords[word] { return known }
+        var out = ""
+        var pending: String?
+        func finishConsonant(_ vowel: String) {
+            if let c = pending { out += c + vowel; pending = nil }
+        }
+        for scalar in normalized.unicodeScalars {
+            let off = scalar.value - base
+            if let c = consonants[off] {
+                finishConsonant("a")
+                pending = c
+            } else if let vowel = vowelSigns[off] {
+                if pending != nil { finishConsonant(vowel) } else { out += vowel }
+            } else if let vowel = independentVowels[off] {
+                finishConsonant("a")
+                out += vowel
+            } else if off == 0x4D {
+                finishConsonant("") // virama: no inherent vowel
+            } else if off == 0x3C {
+                if let c = pending { pending = nuktaVariants[c] ?? c }
+            } else if off == 0x01 || off == 0x02 {
+                finishConsonant("a")
+                out += "n"
+            } else if off == 0x03 {
+                finishConsonant("a")
+                out += "h"
+            } else if (0x66...0x6F).contains(off) {
+                finishConsonant("")
+                out += String(off - 0x66)
+            } else if off == 0x3D {
+                finishConsonant("a")
+                out += "'"
+            } else if off == 0x50 {
+                finishConsonant("a")
+                out += "om"
+            } else if off == 0x70 {
+                finishConsonant("")
+                out += "."
+            }
+            // Reserved encodings, Vedic accent marks and shaping-only glyphs
+            // do not represent a spoken word and must never leak native script.
+        }
+        // Spoken Hindi/Gujarati usually elide the final inherent schwa.
+        finishConsonant("")
+        return out
+    }
+
+    private static let consonants: [UInt32: String] = [
+        0x15:"k",0x16:"kh",0x17:"g",0x18:"gh",0x19:"ng",
+        0x1A:"ch",0x1B:"chh",0x1C:"j",0x1D:"jh",0x1E:"ny",
+        0x1F:"t",0x20:"th",0x21:"d",0x22:"dh",0x23:"n",
+        0x24:"t",0x25:"th",0x26:"d",0x27:"dh",0x28:"n",0x29:"n",
+        0x2A:"p",0x2B:"ph",0x2C:"b",0x2D:"bh",0x2E:"m",0x2F:"y",
+        0x30:"r",0x31:"r",0x32:"l",0x33:"l",0x34:"l",0x35:"v",
+        0x36:"sh",0x37:"sh",0x38:"s",0x39:"h",
+        0x58:"q",0x59:"kh",0x5A:"gh",0x5B:"z",0x5C:"r",0x5D:"rh",0x5E:"f",0x5F:"y"
+    ]
+    private static let vowelSigns: [UInt32: String] = [
+        0x3E:"aa",0x3F:"i",0x40:"i",0x41:"u",0x42:"u",0x43:"ri",0x44:"ri",
+        0x45:"e",0x46:"e",0x47:"e",0x48:"ai",0x49:"o",0x4A:"o",0x4B:"o",
+        0x4C:"au",0x55:"e",0x56:"u",0x57:"u",0x62:"li",0x63:"li"
+    ]
+    private static let independentVowels: [UInt32: String] = [
+        0x04:"a",0x05:"a",0x06:"aa",0x07:"i",0x08:"i",0x09:"u",0x0A:"u",
+        0x0B:"ri",0x0C:"li",0x0D:"e",0x0E:"e",0x0F:"e",0x10:"ai",
+        0x11:"o",0x12:"o",0x13:"o",0x14:"au",0x60:"ri",0x61:"li"
+    ]
+    private static let nuktaVariants = ["k":"q","kh":"kh","g":"gh","j":"z","d":"r","dh":"rh","ph":"f","y":"y"]
 
     // Exact spelling mappings, not arbitrary text substitution or translation.
     private static let casualRomanWords: [String: String] = [
@@ -75,6 +155,15 @@ enum VoiceText {
         "પણ":"pan", "તો":"to", "કહે":"kahe", "કહ્યું":"kahyu", "વાત":"vaat", "બસ":"bas", "જેમ":"jem", "એવું":"evu",
         "તમને":"tamne", "તમારું":"tamaru", "આપનો":"aapno", "ઓફિસ":"office", "મીટિંગ":"meeting", "પ્રોજેક્ટ":"project",
         "રિપોર્ટ":"report", "ટીમ":"team", "ફોન":"phone", "કૉલ":"call", "કોલ":"call", "કંપની":"company",
-        "મેસેજ":"message", "પ્લાન":"plan", "અપડેટ":"update"
+        "મેસેજ":"message", "પ્લાન":"plan", "અપડેટ":"update",
+        "ગુજરાતી":"Gujarati", "હિન્દી":"Hindi", "અંગ્રેજી":"English", "બરાબર":"barabar", "કરશે":"karshe", "કરશો":"karsho",
+        "તમારી":"tamari", "તમારો":"tamaro", "આપેલું":"aapelu", "જ્યારે":"jyare", "ત્યાર":"tyar", "ત્યારે":"tyare",
+        "બધું":"badhu", "બધા":"badha", "બધાને":"badhane", "એક":"ek", "બે":"be", "ત્રણ":"tran", "ચાર":"char",
+        "ખબર":"khabar", "નવું":"navu", "નવો":"navo", "સમય":"samay", "વચ્ચે":"vachche", "શકું":"shaku",
+        "હમણાં":"hamna", "થઈ":"thai", "થયું":"thayu", "થવાનું":"thavanu", "રહ્યું":"rahyu", "રહેવું":"rahevu",
+        "વાંચવું":"vanchvu", "લખવું":"lakhvu", "લખ્યું":"lakhyu", "મોકલવું":"mokalvu", "મોકલો":"moklo", "મોકલી":"mokli",
+        "देना":"dena", "दिया":"diya", "दो":"do", "लेना":"lena", "लिया":"liya", "और":"aur", "लेकिन":"lekin", "अगर":"agar",
+        "फिर":"phir", "पहले":"pehle", "बाद":"baad", "आजकल":"aajkal", "काफी":"kaafi", "करेंगे":"karenge",
+        "हिंदी":"Hindi", "गुजराती":"Gujarati", "अंग्रेजी":"English", "अंग्रेज़ी":"English", "लिखना":"likhna", "भेजना":"bhejna"
     ]
 }
