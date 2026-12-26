@@ -58,9 +58,12 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         // Use the audio recording permission (the same API as the working
         // public WebKit keyboard demo), not camera/capture-session authorization.
         // A user may grant the containing app's microphone permission once.
-        guard microphoneGranted else {
-            fail(microphoneDenied ? "Mic denied. Enable ClipHistory in Settings → Privacy & Security → Microphone." : "First-time setup: open ClipHistory → Voice → Enable microphone, then return here."); return
+        guard !microphoneDenied else {
+            fail("Mic denied. Open ClipHistory → Voice → Enable microphone, then return here."); return
         }
+        // An extension may be unable to observe the containing app permission state.
+        // Do not turn .undetermined into a permanent block: WebKit and iOS still
+        // enforce the system grant, and this attempt requires a deliberate mic tap.
         // Two visible slots inside the reserved panel. Start with only capture;
         // reveal model preparation after microphone reports started.
         let stack = UIStackView(frame: container.bounds)
@@ -272,7 +275,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         // Only this immutable local page, one native user tap, and a mic-only
         // request can reach here. Avoid an unpresentable per-origin web popup.
         // This decision does not change or override iOS-level microphone permission.
-        decisionHandler(microphoneGranted ? .grant : .deny)
+        decisionHandler(microphoneDenied ? .deny : .grant)
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
