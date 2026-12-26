@@ -209,18 +209,18 @@ final class CloudVoiceStream: NSObject, URLSessionWebSocketDelegate {
     private func fail(_ error: CloudVoiceError) { finish(.failure(error)) }
     private func finish(_ result: Result<String, Error>) {
         let callback = completion
-        close()
+        if case .success = result { close(success: true) } else { close() }
         completion = nil; readyCallback = nil
         callback?(result)
     }
-    private func close() {
+    private func close(success: Bool = false) {
         generation = UUID()
         state = .closed
         timer?.invalidate(); timer = nil
         setup?.cancel(); setup = nil
         reader?.cancel(); reader = nil
         writer?.cancel(); writer = nil
-        socket?.cancel(with: .goingAway, reason: nil); socket = nil
+        socket?.cancel(with: success ? .normalClosure : .goingAway, reason: nil); socket = nil
         session?.invalidateAndCancel(); session = nil
         queue.removeAll(keepingCapacity: false); queuedBytes = 0
         totalBytes = 0
