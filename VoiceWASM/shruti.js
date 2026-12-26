@@ -119,17 +119,18 @@
    }
    return voiced?covered/voiced:0;
  }
- function runModel(model,pcm) {
+ function runModel(model,pcm,forcedLanguage=null) {
    const {M,lang}=model, cap=Math.max(65536,Math.ceil(pcm.length/16000)*4096+16384);
-   const p=M._malloc(pcm.byteLength), out=M._malloc(cap);
+   const p=M._malloc(pcm.byteLength), out=M._malloc(cap), lp=forcedLanguage?M._malloc(3):0;
    try {
-     if(!p||!out)throw Error("Not enough memory to transcribe.");
+     if(!p||!out||(forcedLanguage&&!lp))throw Error("Not enough memory to transcribe.");
      // Copy only this view, not the entire source backing buffer after trim.
      M.HEAPU8.set(new Uint8Array(pcm.buffer,pcm.byteOffset,pcm.byteLength),p);
      // The C return value is status/count, not reliably the JSON byte length.
      // Read only the actual NUL-terminated result within our allocated buffer.
      M.HEAPU8.fill(0,out,out+cap);
-     const n=M._needle_transcribe(p,pcm.length,0,0,1,out,cap);
+     if(lp){M.HEAPU8[lp]=forcedLanguage.charCodeAt(0);M.HEAPU8[lp+1]=forcedLanguage.charCodeAt(1);M.HEAPU8[lp+2]=0;}
+     const n=M._needle_transcribe(p,pcm.length,lp,0,1,out,cap);
      if(n<0)throw Error("Offline voice failed.");
      if(out+cap>M.HEAPU8.length)throw Error("Offline voice response incomplete.");
      const end=M.HEAPU8.subarray(out,out+cap).indexOf(0);
@@ -143,7 +144,7 @@
      const score=reliableMetadata?words.reduce((s,w)=>s+Math.log(Math.min(1,Math.max(0.001,w.probability))),0)/words.length:-Infinity;
      const coverage=speechCoverage(pcm,words);
      return {lang,language:r.language,text,score,coverage,words,reliableMetadata};
-   }finally{if(p)M._free(p);if(out)M._free(out);}
+   }finally{if(p)M._free(p);if(out)M._free(out);if(lp)M._free(lp);}
  }
  function choose(results,activeDuration,modelFailure) {
    const valid=results.filter(Boolean).sort((a,b)=>b.score-a.score);
@@ -197,7 +198,22 @@
          try{return runModel(model,part.pcm);}
          catch(_){modelFailure=true;hadEngineError=true;return null;}
        });
-       const chosen=choose(rs,part.activeDuration,modelFailure);
+       let chosen=choose(rs,part.activeDuration,modelFailure);
+       // Both bilingual ASRs occasionally classify clear Indian-accent English
+       // as an Indic script. Decode an English-only alternative only when
+       // the automatic pair hasn't agreed on English.
+       const autos=rs.filter(Boolean).sort((a,b)=>b.score-a.score);
+       if(autos.length===2&&autos.some(r=>r.language!=="en")){
+         try{
+           const en=runModel(models.find(m=>m.lang==="hi"),part.pcm,"en");
+           const strongest=autos[0];
+           if(en&&en.language==="en"&&en.reliableMetadata&&en.coverage>=0.75&&
+              en.score>=Math.log(0.78)&&en.score-strongest.score>=0.12&&
+              !/[\u0900-\u097f\u0a80-\u0aff]/.test(en.text)){
+             chosen={text:en.text.replace(/\bto morrow\b/gi,"tomorrow"),reason:null};
+           }
+         }catch(_){hadEngineError=true;}
+       }
        if(!chosen){missingPart=true;continue;}
        transcripts.push(chosen.text);
        if(chosen.reason)reason=chosen.reason;
