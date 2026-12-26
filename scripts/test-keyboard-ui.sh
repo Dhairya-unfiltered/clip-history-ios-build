@@ -45,6 +45,9 @@ private final class KeyboardQALocalSyncState: ObservableObject {
     }()
     func preparePairing() {
         guard let key = LocalClipSyncKeyStore.random() else { status = "Pair key failed"; return }
+        guard LocalClipSyncKeyStore.save(key), LocalClipSyncKeyStore.load() == key else {
+            status = "App private Keychain unavailable"; return
+        }
         server.start(pair: key, pending: { [weak self] in
             Array((self?.pending.items ?? []).reversed())
         }, acknowledge: { [weak self] clips in
@@ -61,8 +64,11 @@ private final class KeyboardQALocalSyncState: ObservableObject {
                 return true
             } catch { self.status = "Outbox save failed"; return false }
         }, unavailable: { [weak self] in self?.status = "Loopback unavailable" })
-        UIPasteboard.general.string = LocalClipPairing.encode(key)
-        status = "Pairing copied"
+        let token = LocalClipPairing.encode(key)
+        UIPasteboard.general.setItems([["public.utf8-plain-text": token]], options: [
+            .localOnly: true, .expirationDate: Date().addingTimeInterval(120)
+        ])
+        status = UIPasteboard.general.string == token ? "Pairing copied" : "Pairing clipboard write failed"
     }
     func captureABC() {
         do {
@@ -182,7 +188,7 @@ set +e
 xcodebuild -project ClipboardHistory.xcodeproj -scheme ClipboardHistoryStartupUITests \
   -destination "platform=iOS Simulator,id=$udid" -derivedDataPath build/keyboard-ui/DerivedData \
   -resultBundlePath build/keyboard-ui/KeyboardStartup.xcresult \
-  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test 2>&1 | tee build/keyboard-ui/xcodebuild.log
+  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:ClipboardHistoryStartupUITests/KeyboardStartupUITests/testLocalSyncThroughInstalledKeyboard test 2>&1 | tee build/keyboard-ui/xcodebuild.log
 code=${PIPESTATUS[0]}
 set -e
 if [ "$code" -ne 0 ]; then

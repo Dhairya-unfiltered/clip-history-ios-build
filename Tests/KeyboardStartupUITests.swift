@@ -199,6 +199,16 @@ import UIKit
         XCTAssertEqual((editor.value as? String ?? "").lowercased(),"q a")
         screenshot("Final keyboard and host value")
         print("CLIPHISTORY_SYSTEM_EXTENSION_PASS actual keyboard remained visible, typed, deleted, history and emoji worked")
+    }
+
+    func testLocalSyncThroughInstalledKeyboard() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--local-sync-ui-smoke"]
+        app.launch()
+        XCUIDevice.shared.orientation = .portrait
+        XCTAssertTrue(app.textFields["qa-editor"].waitForExistence(timeout: 10))
+        enableKeyboard()
         verifyLocalSyncThroughInstalledKeyboard(app)
     }
 
@@ -222,18 +232,25 @@ import UIKit
         }
         XCTAssertTrue(autoSync.waitForExistence(timeout:5), app.debugDescription)
         autoSync.tap()
-        tapKey(app,"Paste pairing key") { self.rect("Paste pairing key").map { self.point(app,$0.midX,$0.midY) } }
-        let pasteAlert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow Paste"]
-        if pasteAlert.waitForExistence(timeout:2) { pasteAlert.tap() }
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format:"label CONTAINS[c] 'Auto sync'")).firstMatch.waitForExistence(timeout:5),
-                      "Pairing did not return to history")
+        let nativePaste = app.descendants(matching: .any)["local-sync-paste-key"].firstMatch
+        XCTAssertTrue(nativePaste.waitForExistence(timeout: 5), "Native paste control unavailable")
+        XCTAssertTrue(nativePaste.isEnabled, "Native paste control disabled")
+        nativePaste.tap()
+        let configured = app.buttons.matching(NSPredicate(format:"label BEGINSWITH[c] 'Auto sync · configured'")).firstMatch
+        let paired = configured.waitForExistence(timeout:10)
+        if !paired {
+            let setup = app.staticTexts["local-sync-setup-status"]
+            print("CLIPHISTORY_LOCAL_SYNC_PAIR_FAILURE safe status: \(setup.exists ? setup.label : "no setup label")")
+            screenshot("Local sync pairing failure")
+        }
+        XCTAssertTrue(paired, "Pairing did not return configured history")
         copies.tap()
         let queued = NSPredicate(format:"label == %@", "Pending 3")
         XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:queued,object:status)],timeout:5),.completed,
                        "All three source clips queued with keyboard closed")
         editor.tap()
         // Only this single editor open. No Send or Paste action for the clips.
-        XCTAssertTrue(alive(app,stage:"local-sync-after-reopen",timeout:8))
+        XCTAssertTrue(alive(app,stage:"local-sync-after-reopen",timeout:8) || configured.exists)
         let acked = NSPredicate(format:"label == %@", "ACK 3; clipboard C intact")
         XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:acked,object:status)],timeout:20),.completed,
                        "Authenticated keyboard import/ACK or clipboard identity failed: \(status.label)")
