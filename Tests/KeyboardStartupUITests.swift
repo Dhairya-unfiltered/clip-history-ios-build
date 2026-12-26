@@ -199,5 +199,58 @@ import UIKit
         XCTAssertEqual((editor.value as? String ?? "").lowercased(),"q a")
         screenshot("Final keyboard and host value")
         print("CLIPHISTORY_SYSTEM_EXTENSION_PASS actual keyboard remained visible, typed, deleted, history and emoji worked")
+        verifyLocalSyncThroughInstalledKeyboard(app)
+    }
+
+    private func verifyLocalSyncThroughInstalledKeyboard(_ app: XCUIApplication) {
+        app.terminate()
+        app.launchArguments = ["--local-sync-ui-smoke"]
+        app.launch()
+        let pair = app.buttons["qa-sync-pair"]
+        let copies = app.buttons["qa-sync-copies"]
+        let status = app.staticTexts["qa-sync-status"]
+        let editor = app.textFields["qa-editor"]
+        XCTAssertTrue(pair.waitForExistence(timeout: 10), app.debugDescription)
+        pair.tap()
+        XCTAssertEqual(status.label, "Pairing copied")
+        editor.tap()
+        selectKeyboard(app)
+        XCTAssertTrue(alive(app,stage:"local-sync-pair"))
+        let autoSync = app.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] 'Auto sync'")).firstMatch
+        if !autoSync.exists {
+            tapKey(app,"History"){ self.rect("Paste").map{self.point(app,0.94,$0.midY)} }
+        }
+        XCTAssertTrue(autoSync.waitForExistence(timeout:5), app.debugDescription)
+        autoSync.tap()
+        tapKey(app,"Paste pairing key") { self.rect("Paste pairing key").map { self.point(app,$0.midX,$0.midY) } }
+        let pasteAlert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow Paste"]
+        if pasteAlert.waitForExistence(timeout:2) { pasteAlert.tap() }
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format:"label CONTAINS[c] 'Auto sync'")).firstMatch.waitForExistence(timeout:5),
+                      "Pairing did not return to history")
+        copies.tap()
+        let queued = NSPredicate(format:"label == %@", "Pending 3")
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:queued,object:status)],timeout:5),.completed,
+                       "All three source clips queued with keyboard closed")
+        editor.tap()
+        // Only this single editor open. No Send or Paste action for the clips.
+        XCTAssertTrue(alive(app,stage:"local-sync-after-reopen",timeout:8))
+        let acked = NSPredicate(format:"label == %@", "ACK 3; clipboard C intact")
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:acked,object:status)],timeout:20),.completed,
+                       "Authenticated keyboard import/ACK or clipboard identity failed: \(status.label)")
+        if !autoSync.exists {
+            tapKey(app,"History"){ self.rect("Paste").map{self.point(app,0.94,$0.midY)} }
+        }
+        screenshot("Actual local auto sync history after one opening")
+        // Newest first. Scroll the history region if the small keyboard viewport
+        // virtualizes older rows; never click Paste or Send.
+        for text in ["QA-Sync-C", "QA-Sync-B", "QA-Sync-A"] {
+            var found = app.staticTexts[text].exists || rect(text) != nil
+            for _ in 0..<3 where !found {
+                point(app,0.52,0.86).press(forDuration:0.10, thenDragTo:point(app,0.52,0.74))
+                found = app.staticTexts[text].exists || rect(text) != nil
+            }
+            XCTAssertTrue(found, "Expected imported clipboard history entry: "+text)
+        }
+        print("CLIPHISTORY_LOCAL_SYNC_SYSTEM_EXTENSION_PASS three authenticated clips on single keyboard opening, clipboard unchanged")
     }
 }

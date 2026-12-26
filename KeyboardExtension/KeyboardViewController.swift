@@ -81,6 +81,7 @@ final class KeyboardViewController: UIInputViewController {
     private var localSyncPulling = false
     private var localSyncNext: TimeInterval = 0
     private var localSyncPullToken = UUID()
+    private var localSyncSavingPair = false
     private var historyTapInFlight = false
     private var historyTapToken = UUID()
     private let clipboardButton = UIButton(type: .system)
@@ -950,24 +951,28 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func pasteLocalSyncPairing() {
-        guard panel == .localSyncSetup, hasFullAccess else {
+        guard panel == .localSyncSetup, hasFullAccess, !localSyncSavingPair else {
             showFailure("Enable Full Access for device-local sync."); return
         }
         let snapshot = clipboard.read()
         guard case .text(let token) = snapshot.content, let pair = LocalClipPairing.decode(token) else {
             showFailure("Clipboard does not contain a ClipHistory pairing key."); return
         }
-        guard LocalClipSyncKeyStore.save(pair) else { showFailure("Private pairing key could not be saved."); return }
         localSyncClient.stop()
         localSyncPullToken = UUID()
+        let setupToken = localSyncPullToken
         localSyncPulling = false
-        localSyncPair = pair
-        localSyncNext = 0
-        // Format is already excluded from capture; scrub any copy that predates
-        // this update as an additional precaution. No secret tombstone.
+        localSyncSavingPair = true
+        // Fail closed: do not enable a new pairing until exact old secret text
+        // was scrubbed successfully; no secret tombstone and no host-text insertion.
         store.scrubExactSecretAsync(token) { [weak self] ok in
-            guard let self, self.keyboardVisible, self.panel == .localSyncSetup else { return }
-            if !ok { self.showFailure("Could not scrub old pairing text. Key is kept privately; remove old history if present.") }
+            guard let self else { return }
+            self.localSyncSavingPair = false
+            guard self.localSyncPullToken == setupToken, self.keyboardVisible, self.panel == .localSyncSetup else { return }
+            guard ok else { self.showFailure("Could not scrub old pairing text. Pairing was not enabled."); return }
+            guard LocalClipSyncKeyStore.save(pair) else { self.showFailure("Private pairing key could not be saved."); return }
+            self.localSyncPair = pair
+            self.localSyncNext = 0
             self.show(.history)
             self.showFailure("Automatic sync paired. Keep floating capture running to receive clips.")
         }
