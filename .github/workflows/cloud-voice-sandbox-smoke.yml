@@ -1,0 +1,18 @@
+name: Cloud voice sandbox smoke
+on:
+  push:
+    branches: [cloud-voice-sandbox]
+jobs:
+  smoke:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: node Tests/VoiceCaptureInteractionTest.js
+      - run: swiftc KeyboardExtension/CloudVoiceStream.swift KeyboardExtension/CloudVoiceRelayClient.swift Tests/CloudVoiceEnvelopeTests.swift -o /tmp/cloud-voice-test && /tmp/cloud-voice-test
+      - run: |
+          brew install xcodegen
+          mkdir -p VoiceWASMAssets
+          touch VoiceWASMAssets/.keep
+          xcodegen generate
+          xcodebuild -project ClipboardHistory.xcodeproj -scheme ClipboardHistory -configuration Debug -sdk iphoneos -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO build > /tmp/build.log 2>&1 || { tail -120 /tmp/build.log; exit 1; }
+          tail -10 /tmp/build.log
