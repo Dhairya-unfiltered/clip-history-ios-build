@@ -38,7 +38,7 @@ enum SarvamVoiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .consentRequired: return "Choose Sarvam voice and confirm before recording."
-        case .freeUnavailable: return "Sarvam unavailable or key/credits rejected. Nothing inserted."
+        case .unavailable: return "Sarvam unavailable or key/credits rejected. Nothing inserted."
         case .network: return "Sarvam voice connection failed. Nothing inserted."
         case .overloaded: return "Network too slow for live voice. Nothing inserted."
         case .timeout: return "Sarvam voice timed out. Nothing inserted."
@@ -51,7 +51,7 @@ enum SarvamVoiceError: LocalizedError {
 
 /// All methods and callbacks run on main. URLSession delegate queue is main.
 /// Sessions exist only for an explicit user tap; no retry, no background capture.
-/// No local files, logs, account credential, or transcript retention in transport.
+/// No local files, logs or persistent credential/transcript retention in transport.
 final class SarvamVoiceStream: NSObject, URLSessionWebSocketDelegate {
     private enum State { case idle, connecting, ready, finishing, closed }
     private var state: State = .idle
@@ -81,7 +81,7 @@ final class SarvamVoiceStream: NSObject, URLSessionWebSocketDelegate {
         self.completion = completion
         generation = UUID()
         state = .connecting
-        deadline(12, id: generation)
+        deadline(8, id: generation)
         var request = URLRequest(url: SarvamEnvelope.url)
         request.setValue(key, forHTTPHeaderField: "api-subscription-key")
         let config = URLSessionConfiguration.ephemeral
@@ -111,12 +111,12 @@ final class SarvamVoiceStream: NSObject, URLSessionWebSocketDelegate {
         pump()
     }
 
-    /// Explicit user Stop; send audio-done only after every pending byte has left.
+    /// Explicit user Stop; send speech_end/end only after every pending byte has left.
     func stop() {
         guard state == .ready else { cancel(); return }
         guard totalBytes >= 11_200 else { fail(.empty); return }
         state = .finishing
-        deadline(8, id: generation)
+        deadline(12, id: generation)
         pump()
     }
     func cancel() { close(); completion = nil; readyCallback = nil }
