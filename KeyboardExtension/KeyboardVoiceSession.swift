@@ -24,6 +24,9 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private weak var captureSlot: UIView?
     private weak var warmSlot: UIView?
     private var wasmEngine: KeyboardVoiceWASM?
+    private var cloudStream: CloudVoiceStream?
+    private var cloudPreparing = false
+    private var cloudStopRequested = false
     private var heartbeat: Timer?
     private var timer: Timer?
     private var stopTimer: Timer?
@@ -37,6 +40,44 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var permissionWasRequested = false
     private let host = "cliphistory-voice.invalid"
     private let maximumFrames = 480000 // 30 seconds at 16 kHz, mono; explicit Stop can finish earlier.
+
+    /// Separate experimental cloud path: only call from a visible cloud-consent confirmation.
+    /// The supplied relay MUST be authenticated and free-only, with no paid method.
+    func startCloud(in container: UIView, explicitConsent: Bool,
+                    grantProvider: @escaping CloudVoiceStream.GrantProvider,
+                    onState: @escaping (State) -> Void, onResult: @escaping (VoiceRecognitionResult) -> Void) {
+        guard !busy, cloudStream == nil else { return }
+        self.onState = onState
+        self.onResult = onResult
+        guard explicitConsent else { fail(CloudVoiceError.consentRequired.localizedDescription); return }
+        guard container.window != nil else { fail("Keyboard not visible. Try the mic again."); return }
+        guard !microphoneDenied else { fail("Mic denied. Open ClipHistory → Voice → Enable microphone."); return }
+        let stream = CloudVoiceStream()
+        cloudStream = stream
+        cloudPreparing = true
+        cloudStopRequested = false
+        transition(.starting)
+        stream.start(explicitConsent: explicitConsent, grantProvider: grantProvider, onReady: { [weak self, weak stream, weak container] in
+            guard let self, let stream, self.cloudStream === stream else { return }
+            guard let container, container.window != nil else { self.fail("Keyboard hidden. Recording cancelled."); return }
+            self.cloudPreparing = false
+            // The transport is ready before opening the microphone; no early words dropped.
+            self.state = .idle
+            self.start(in: container, language: .automatic, onState: onState, onResult: onResult)
+        }, completion: { [weak self, weak stream] result in
+            guard let self, let stream, self.cloudStream === stream else { return }
+            switch result {
+            case .success(let text):
+                let roman = VoiceText.romanize(text, language: .automatic)
+                guard !VoiceText.hasNativeScript(roman), !roman.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    self.fail("Cloud transcript could not be rendered. Nothing inserted."); return
+                }
+                // Always review cloud output until accuracy and device tests pass.
+                self.deliver(VoiceRecognitionResult(text: roman, requiresReview: true, reviewReason: "Review cloud transcript before inserting."))
+            case .failure(let error): self.fail(error.localizedDescription)
+            }
+        })
+    }
 
     /// Invoke on the main thread in direct response to tapping the keyboard mic.
     /// The provided container must be visible, with room for the consent/recording status.
@@ -52,7 +93,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         self.stopping = false
         self.permissionWasRequested = false
         guard container.window != nil else { fail("Keyboard not visible. Try the mic again."); return }
-        guard KeyboardVoiceWASM.isBundled else {
+        guard cloudStream != nil || KeyboardVoiceWASM.isBundled else {
             fail("Offline voice model assets missing. Reinstall the full IPA."); return
         }
         // Use the audio recording permission (the same API as the working
@@ -149,6 +190,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             return
         }
         stopping = true
+        if cloudStream != nil { cloudStopRequested = true }
         timer?.invalidate()
         timer = nil
         let token = id
@@ -204,6 +246,10 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         closeWebCapture()
         wasmEngine?.cancel()
         wasmEngine = nil
+        cloudStream?.cancel()
+        cloudStream = nil
+        cloudPreparing = false
+        cloudStopRequested = false
         voiceStack?.removeFromSuperview()
         voiceStack = nil
         captureSlot = nil
@@ -223,6 +269,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         timer?.invalidate()
         stopTimer?.invalidate()
         wasmEngine?.cancel()
+        cloudStream?.cancel()
         if let observer = memoryObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = interruptionObserver { NotificationCenter.default.removeObserver(observer) }
         // The web view owns the stream; its JS heartbeat also closes capture if the extension disappears.
@@ -238,7 +285,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }
         // An async JS function returns a Promise, which evaluateJavaScript
         // cannot always bridge. Return a primitive immediately, as the demo does.
-        webView.evaluateJavaScript("window.clipStart('\(token.uuidString)'); 0") { [weak self] _, error in
+        webView.evaluateJavaScript("window.clipStart('\(token.uuidString)',\(cloudStream == nil ? 16000 : 24000)); 0") { [weak self] _, error in
             if let error = error, let self = self, self.id == token {
                 self.fail("Mic page start failed [\((error as NSError).code)]. Tap Retry.")
             }
@@ -290,13 +337,17 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             transition(.recording)
             let token = id
             timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
-                if let self = self, self.id == token { self.stop() }
+                if let self = self, self.id == token {
+                    if self.cloudStream != nil { self.fail(CloudVoiceError.limit.localizedDescription) }
+                    else { self.stop() }
+                }
             }
-            startWarming()
+            if cloudStream == nil { startWarming() }
         case "pcm":
             guard state == .recording, let encoded = body["data"] as? String,
                   encoded.utf8.count <= 12000,
                   let data = Data(base64Encoded: encoded), data.count % 2 == 0 else { return }
+            if let cloudStream { cloudStream.append(data); return }
             let bytes = [UInt8](data)
             let limit = min(bytes.count / 2, maximumFrames - frames.count)
             for i in 0..<max(0, limit) {
@@ -348,6 +399,12 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private func process() {
         closeWebCapture()
         stopping = false
+        if let cloudStream {
+            guard cloudStopRequested else { fail(CloudVoiceError.incomplete.localizedDescription); return }
+            transition(.processing)
+            cloudStream.stop()
+            return
+        }
         guard frames.count >= 5600 else { fail("No clear speech detected. Try again."); return }
         let utterance = frames
         frames.removeAll(keepingCapacity: false)
@@ -423,7 +480,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
   }
   window.clipHeartbeat = id => { if(active === id) beat = performance.now(); };
   window.clipStop = (id, finish) => end(id, finish ? 'done' : null);
-  window.clipStart = async id => {
+  window.clipStart = async (id, targetRate = 16000) => {
+    if(targetRate !== 16000 && targetRate !== 24000) return;
     if (active !== null) return;
     active = id; beat = performance.now(); started = 0; phase = sum = count = 0;
     // The native 15-second startup deadline controls any pending permission.
@@ -451,7 +509,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
       }, 1250);
       try { await resumePromise; } finally {clearTimeout(gestureTimer);resumeButton.hidden=true;resumeButton.onclick=null;}
       if (active !== id) return;
-      if (ctx.sampleRate < 16000 || ctx.sampleRate > 192000) throw new Error('Unsupported sample rate');
+      if (ctx.sampleRate < targetRate || ctx.sampleRate > 192000) throw new Error('Unsupported sample rate');
       source = ctx.createMediaStreamSource(stream);
       processor = ctx.createScriptProcessor(1024,1,1);
       gain = ctx.createGain(); gain.gain.value = 0;
@@ -460,7 +518,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         const input = e.inputBuffer.getChannelData(0);
         const out = [];
         for (let i=0;i<input.length;i++) {
-          sum += input[i]; count++; phase += 16000;
+          sum += input[i]; count++; phase += targetRate;
           if (phase >= ctx.sampleRate) {
             phase -= ctx.sampleRate;
             let val = Math.max(-1, Math.min(1, sum/count));
@@ -475,8 +533,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
           // A real audio callback, not just getUserMedia success, confirms the mic is usable.
           if(!started) {
             started=performance.now(); beat=started;
-            hardStop=setTimeout(()=>end(id,'done'),30000);
-            set('Listening • Stop anytime (30s max)'); send(id,'started',null);
+            hardStop=setTimeout(()=>end(id,targetRate === 24000 ? 'cancelled' : 'done', 'session-limit'),30000);
+            set(targetRate === 24000 ? 'Cloud voice • Stop anytime' : 'Listening • Stop anytime (30s max)'); send(id,'started',null);
           }
           send(id,'pcm',btoa(String.fromCharCode.apply(null,bytes)));
         }
