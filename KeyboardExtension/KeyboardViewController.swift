@@ -617,7 +617,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func buildVoice() {
         let automatic = UILabel()
-        automatic.text = "Auto-detect • English, Hindi, Gujarati"
+        automatic.text = "Offline · English, Hinglish, Gujlish"
         automatic.font = .systemFont(ofSize: 12, weight: .medium)
         automatic.textColor = .secondaryLabel
         automatic.textAlignment = .center
@@ -719,20 +719,22 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func updateVoiceState(_ state: KeyboardVoiceSession.State) {
+        let wasRecording = voiceState == .recording
         voiceState = state
+        if state == .recording && !wasRecording { feedback.selectionChanged() }
         let reviewing = state == .idle && pendingVoice != nil
-        voiceCaptureView?.isHidden = reviewing
+        voiceCaptureView?.isHidden = reviewing || ![KeyboardVoiceSession.State.starting, .recording, .processing].contains(state)
         voiceReviewScroll?.isHidden = !reviewing
         voiceReviewLabel?.text = reviewing ? pendingVoice : nil
         switch state {
         case .starting:
-            voiceStatus?.text = "Starting microphone…"
+            voiceStatus?.text = "Starting mic… Wait for Listening."
             voiceControl?.setTitle("Cancel", for: .normal)
         case .recording:
-            voiceStatus?.text = "Listening… Tap Stop when finished."
+            voiceStatus?.text = "Listening · Tap Stop when done"
             voiceControl?.setTitle("Stop", for: .normal)
         case .processing:
-            voiceStatus?.text = "Transcribing locally…"
+            voiceStatus?.text = "Transcribing on your phone…"
             voiceControl?.setTitle("Cancel", for: .normal)
         case .idle:
             voiceStatus?.text = pendingVoice == nil ? "Tap Record to dictate. No audio leaves your phone." : (pendingVoiceReason ?? "Review before inserting.")
@@ -743,7 +745,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         voiceButton.setImage(UIImage(systemName: state == .recording ? "stop.circle.fill" : "mic"), for: .normal)
         voiceButton.tintColor = state == .recording ? .systemRed : .label
-        voiceButton.accessibilityLabel = state == .recording ? "Stop recording" : (reviewing ? "Retry recording" : "Voice typing")
+        voiceButton.accessibilityLabel = state == .recording ? "Stop recording" : (reviewing ? "Discard and record again" : "Voice typing")
     }
 
     private func stopVoice() {
