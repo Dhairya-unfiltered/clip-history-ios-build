@@ -142,6 +142,20 @@ src+="""
       targets:
         - ClipboardHistoryStartupUITests
 """
+# Simulator-only ad hoc entitlements: distinct private Keychain access groups.
+# A build with signing disabled has no app identifier and cannot exercise Keychain.
+import plistlib
+for path, bundle in [
+    ("build/keyboard-ui/QAApp.entitlements", "local.clipboardhistory.app"),
+    ("build/keyboard-ui/QAKeyboard.entitlements", "local.clipboardhistory.app.keyboard"),
+]:
+    app_id = "QA12345678." + bundle
+    with open(path, "wb") as f:
+        plistlib.dump({"application-identifier": app_id,
+                       "keychain-access-groups": [app_id]}, f)
+    line = "        PRODUCT_BUNDLE_IDENTIFIER: " + bundle + "\n"
+    assert src.count(line) == 1
+    src = src.replace(line, line + "        CODE_SIGN_ENTITLEMENTS: " + path + "\n", 1)
 p.write_text(src)
 PY
 xcodegen generate
@@ -188,7 +202,7 @@ set +e
 xcodebuild -project ClipboardHistory.xcodeproj -scheme ClipboardHistoryStartupUITests \
   -destination "platform=iOS Simulator,id=$udid" -derivedDataPath build/keyboard-ui/DerivedData \
   -resultBundlePath build/keyboard-ui/KeyboardStartup.xcresult \
-  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:ClipboardHistoryStartupUITests/KeyboardStartupUITests/testLocalSyncThroughInstalledKeyboard test 2>&1 | tee build/keyboard-ui/xcodebuild.log
+  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- -only-testing:ClipboardHistoryStartupUITests/KeyboardStartupUITests/testLocalSyncThroughInstalledKeyboard test 2>&1 | tee build/keyboard-ui/xcodebuild.log
 code=${PIPESTATUS[0]}
 set -e
 if [ "$code" -ne 0 ]; then
