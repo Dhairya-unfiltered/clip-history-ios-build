@@ -1,0 +1,86 @@
+{
+  "repository": "simple-voice/indic-transcribe-flex-coreml",
+  "revision": "9fd3d003b999fad572aeb1d54c5f954118d9c63d",
+  "files": [
+    {
+      "path": "DecoderKV.mlmodelc/analytics/coremldata.bin",
+      "size": 243,
+      "sha256": "f13e3fa1d3e68f7c6e1aea5b16b270c3c9db2a6d9983870f5f161c458e07c5eb"
+    },
+    {
+      "path": "DecoderKV.mlmodelc/coremldata.bin",
+      "size": 4475,
+      "sha256": "91c9498673d50f4481c998ccc64ff06b8fc8d8de79a4b2739a5c564f46357c71"
+    },
+    {
+      "path": "DecoderKV.mlmodelc/model.mil",
+      "size": 1332796,
+      "sha256": "54aa793c724e81b01ed4568b7e5ecac05822197a8d9c548d9bb1bf6f3293f0e6"
+    },
+    {
+      "path": "DecoderKV.mlmodelc/weights/weight.bin",
+      "size": 222895168,
+      "sha256": "9b9f297a1c28f652f61d8a3fc1e3e00b9596b9b9a68723d1499e2673da5a593e"
+    },
+    {
+      "path": "EncoderInt4.mlmodelc/analytics/coremldata.bin",
+      "size": 243,
+      "sha256": "8d51cd648e6f46bd8912116a889234d1002f88a6dd506dc77041b1738bd61376"
+    },
+    {
+      "path": "EncoderInt4.mlmodelc/coremldata.bin",
+      "size": 495,
+      "sha256": "bc21fc8501c59090073aaa8d0398e1be2a9327e1e24a9e75872e33833a20c37a"
+    },
+    {
+      "path": "EncoderInt4.mlmodelc/model.mil",
+      "size": 1178946,
+      "sha256": "6e20a4e8d6dfb31d67ae2792b06b1998e61fc7cebbf4df93cf6fc3f45e28e79e"
+    },
+    {
+      "path": "EncoderInt4.mlmodelc/weights/weight.bin",
+      "size": 445464896,
+      "sha256": "0474bf2b7654763d7d2aacfdecbd1ad7663da4515dd49716268565156d5f62b1"
+    },
+    {
+      "path": "Indic_Open_Model_License.md",
+      "size": 25546,
+      "sha256": "b39f2a9cb2d5ace3a03f4425cbc6db38ebd9a53ab7a7648d67dc1e0998ad75c2"
+    },
+    {
+      "path": "NOTICE.md",
+      "size": 577,
+      "sha256": "256cc3c70932577ea0e8ae7072dc0b17be530ee71e83d392bf6f02130aaadd66"
+    },
+    {
+      "path": "Preprocessor.mlmodelc/analytics/coremldata.bin",
+      "size": 243,
+      "sha256": "c80c90893b7e2dc655f79ef6abf93a88d8e7bbc7654ac2e939bdeb9716783734"
+    },
+    {
+      "path": "Preprocessor.mlmodelc/coremldata.bin",
+      "size": 504,
+      "sha256": "2bce259123150c0a637d207938bac8333b49672e75708ddbc47a11463852c4df"
+    },
+    {
+      "path": "Preprocessor.mlmodelc/model.mil",
+      "size": 1834570,
+      "sha256": "60ab78b06dc8315de16049c7a06459144d192b95061122e697fb3647dd60d1a3"
+    },
+    {
+      "path": "Preprocessor.mlmodelc/weights/weight.bin",
+      "size": 1953088,
+      "sha256": "2ada6dad7ba6b87c8db2c35bc31d709f4303a85b1594e0e14a896f4d2dc0e3eb"
+    },
+    {
+      "path": "metadata.json",
+      "size": 1155,
+      "sha256": "8c3e8c0b28122d03fb2073d05bfcecccd058cdf929b675312055bce4ce52aced"
+    },
+    {
+      "path": "vocab.json",
+      "size": 157298,
+      "sha256": "7d56882fe11c3e6245da9f09aa49773ed559bee62a007eabd0ea91d15bb8d84e"
+    }
+  ]
+}
