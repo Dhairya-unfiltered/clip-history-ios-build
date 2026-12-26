@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 enum SarvamKeyStore {
-    static let consent = "Sarvam receives your voice over the internet. Your own API credits are used; charges depend on your Sarvam account. No background recording."
+    static let consent = "Sarvam receives your voice over the internet. Uses your own API credits (pay-as-you-go ₹0.50/min before tax; check your balance). No background recording."
     static func valid(_ key: String) -> Bool {
         (8...512).contains(key.utf8.count) && key.unicodeScalars.allSatisfy { (0x21...0x7e).contains($0.value) }
     }
