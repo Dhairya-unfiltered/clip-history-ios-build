@@ -124,7 +124,7 @@ jobs:
                   let t = Date()
                   let engine = try IndicFlexEngine(directory:dir.appendingPathComponent("flex"))
                   print("MODEL LOADING",Date().timeIntervalSince(t))
-                  let names = ["english","mixed-hi","mixed-gu","real-gu0","real-gu2","real-gu3","real-hi1","real-hi3","real-en0","real-en2","real-en3","real-en4"]
+                  let names = ["mixed-hi","mixed-gu","real-hi1","real-hi3","real-en3","real-en4"]
                   for name in names {
                       let file = dir.appendingPathComponent(name+".pcm")
                       guard let raw = try? Data(contentsOf:file) else { continue }
@@ -138,11 +138,14 @@ jobs:
                           samples.append(Float(sample)/32768)
                       }
                       let ref = (try? String(contentsOf:dir.appendingPathComponent(name+".txt"),encoding:.utf8)) ?? ""
-                      for lang in [nil, name.contains("gu") ? "gu" : name.contains("hi") ? "hi" : "en"] as [String?] {
+                      for tail in [0,8000,16000] {
+                          let lang: String? = nil
+                          var padded = samples
+                          padded.append(contentsOf: repeatElement(Float(0),count:tail))
                           let start=Date()
                           do {
-                              let result=try await engine.transcribe(samples:samples,language:lang)
-                              print("INDIC BENCH", name, "mode",lang ?? "auto","secs",Date().timeIntervalSince(start),"result",result.text,"languages",result.languages,"probability",result.languageProbability,"reference",ref)
+                              let result=try await engine.transcribe(samples:padded,language:lang)
+                              print("INDIC BENCH", name, "tail samples",tail,"mode",lang ?? "auto","secs",Date().timeIntervalSince(start),"result",result.text,"languages",result.languages,"probability",result.languageProbability,"reference",ref)
                           } catch { print("INDIC FAILURE",name,lang ?? "auto",error) }
                       }
                   }
