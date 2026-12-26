@@ -37,6 +37,10 @@ targets:
         excludes:
           - Info.plist
           - VoiceSpeechEngine.swift
+          - IndicFlexResources
+      - path: ClipboardHistoryApp/IndicFlexResources
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.clipboardhistory.app
