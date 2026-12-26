@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - keyboard-voice-suggestions-preview
+      - sarvam-voice-sandbox
 
 permissions:
   contents: read
@@ -31,6 +32,12 @@ jobs:
 
       - name: Run core regression tests
         run: bash scripts/test-clipboard-core.sh
+
+      - name: Verify Sarvam framing and key safety without credentials
+        run: |
+          node Tests/VoiceCaptureInteractionTest.js
+          swiftc Shared/VoiceText.swift Tests/VoiceTextTests.swift -o /tmp/voice-text-test && /tmp/voice-text-test
+          swiftc -framework Security Shared/SarvamKeyStore.swift KeyboardExtension/SarvamVoiceStream.swift Tests/SarvamVoiceEnvelopeTests.swift -o /tmp/sarvam-voice-tests && /tmp/sarvam-voice-tests
 
       - name: Prepare fast offline Hindi and Gujarati models
         run: bash scripts/prepare-shruti-assets.sh
