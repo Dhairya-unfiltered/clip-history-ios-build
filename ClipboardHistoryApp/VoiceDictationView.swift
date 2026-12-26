@@ -18,6 +18,7 @@ final class VoiceRecorder: ObservableObject {
     @Published private(set) var mode: VoiceMode = .quick
     @Published private(set) var enhancedInstalled = false
     @Published private(set) var enhancedResident = false
+    @Published private(set) var enhancedReleaseCount = 0
     private var selectedManually = false
     private var enhancedService: Any?
     private var enhancedPrep: Task<Void, Never>?
@@ -64,7 +65,11 @@ final class VoiceRecorder: ObservableObject {
         enhancedPrep?.cancel()
         enhancedPrep = nil
         if #available(iOS 18.0, *), let service = enhancedService as? IndicFlexService {
-            Task { await service.release() }
+            enhancedReleaseCount += 1
+            Task { [weak self] in
+                await service.release()
+                self?.enhancedReleaseCount -= 1
+            }
         }
         enhancedService = nil
         enhancedResident = false
@@ -393,7 +398,7 @@ struct VoiceDictationView: View {
                     Text("English · Hinglish · Gujlish")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    IndicFlexDownloadPanel(modelInUse: model.busy || model.enhancedResident)
+                    IndicFlexDownloadPanel(modelInUse: model.busy || model.enhancedResident || model.enhancedReleaseCount > 0)
                     Picker("Voice model", selection: Binding(get: { model.mode }, set: { model.chooseMode($0) })) {
                         ForEach(VoiceRecorder.VoiceMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
                     }
@@ -472,7 +477,7 @@ struct VoiceDictationView: View {
         .onAppear { model.refreshPermission(); model.refreshModelChoice() }
         .onChange(of: scenePhase) { phase in
             if phase == .background { model.cancel() }
-            if phase == .active { model.refreshPermission() }
+            if phase == .active { model.refreshPermission(); model.refreshModelChoice() }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notice in
             let raw = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
