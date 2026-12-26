@@ -11,6 +11,16 @@ final class VoiceRecorder: ObservableObject {
     @Published private(set) var status = "Ready"
     @Published private(set) var permissionGranted = false
     @Published private(set) var permissionDenied = false
+    enum VoiceMode: String, CaseIterable, Identifiable {
+        case enhanced = "Enhanced", quick = "Quick"
+        var id: String { rawValue }
+    }
+    @Published private(set) var mode: VoiceMode = .quick
+    @Published private(set) var enhancedInstalled = false
+    @Published private(set) var enhancedResident = false
+    private var selectedManually = false
+    private var enhancedService: Any?
+    private var enhancedPrep: Task<Void, Never>?
 
     private let webVoice = KeyboardVoiceWASM(maximumFrames: 480000)
     private weak var surface: UIView?
@@ -23,7 +33,48 @@ final class VoiceRecorder: ObservableObject {
     private var generation = UUID()
 
     var busy: Bool { recording || processing || requestingPermission }
-    var hasModel: Bool { KeyboardVoiceWASM.isBundled && VoiceLanguage(rawValue: "auto") != nil }
+    var hasModel: Bool {
+        mode == .enhanced ? enhancedInstalled : KeyboardVoiceWASM.isBundled && VoiceLanguage(rawValue: "auto") != nil
+    }
+    func refreshModelChoice() {
+        if #available(iOS 18.0, *) {
+            enhancedInstalled = (try? IndicFlexModelFiles.modelDirectory()) != nil
+        } else { enhancedInstalled = false }
+        if !selectedManually && enhancedInstalled { mode = .enhanced }
+        if !enhancedInstalled && mode == .enhanced && !busy {
+            // Selection is explicit. Do not silently transcribe with a different model.
+            status = "Enhanced model is not installed. Download it or choose Quick."
+        }
+    }
+    func chooseMode(_ value: VoiceMode) {
+        guard !busy else { return }
+        selectedManually = true
+        mode = value
+        if value == .quick { releaseEnhanced() }
+        status = hasModel ? "Ready" : "Download the enhanced model before recording."
+    }
+    @available(iOS 18.0, *)
+    private func service() -> IndicFlexService {
+        if let existing = enhancedService as? IndicFlexService { return existing }
+        let created = IndicFlexService()
+        enhancedService = created
+        return created
+    }
+    private func releaseEnhanced() {
+        enhancedPrep?.cancel()
+        enhancedPrep = nil
+        if #available(iOS 18.0, *), let service = enhancedService as? IndicFlexService {
+            Task { await service.release() }
+        }
+        enhancedService = nil
+        enhancedResident = false
+    }
+    func memoryWarning() {
+        if mode == .enhanced && busy {
+            cancel()
+            status = "iPhone released the enhanced model. Try a shorter recording."
+        } else { releaseEnhanced() }
+    }
 
     func attachSurface(_ view: UIView) {
         surface = view
@@ -47,8 +98,9 @@ final class VoiceRecorder: ObservableObject {
 
     func start() {
         guard !busy else { return }
-        guard hasModel else { status = "Offline voice assets missing. Reinstall the full IPA."; return }
-        guard surface?.window != nil else { status = "Voice panel not ready. Tap Record again."; return }
+        refreshModelChoice()
+        guard hasModel else { status = mode == .enhanced ? "Download the enhanced model or choose Quick." : "Offline voice assets missing. Reinstall the full IPA."; return }
+        if mode == .quick && surface?.window == nil { status = "Voice panel not ready. Tap Record again."; return }
         requestPermission(recordAfterGrant: true)
     }
 
@@ -107,13 +159,28 @@ final class VoiceRecorder: ObservableObject {
             // This is model preparation only; PCM is not transferred until Stop.
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.generation == token, self.recording else { return }
-                self.warmModel()
+                if self.mode == .enhanced { self.warmEnhanced(token: token) }
+                else { self.warmModel() }
             }
         } catch {
             endAudio()
             try? FileManager.default.removeItem(at: url)
             recordingURL = nil
             status = "Microphone couldn't start. Try again."
+        }
+    }
+
+    private func warmEnhanced(token: UUID) {
+        guard #available(iOS 18.0, *), let directory = try? IndicFlexModelFiles.modelDirectory() else { return }
+        let service = service()
+        enhancedResident = true
+        enhancedPrep = Task { [weak self] in
+            do {
+                try await service.prepare(directory: directory)
+            } catch {
+                guard let self, self.generation == token else { return }
+                self.enhancedResident = false
+            }
         }
     }
 
@@ -165,6 +232,10 @@ final class VoiceRecorder: ObservableObject {
     }
 
     private func transcribe(_ samples: [Float], token: UUID) {
+        if mode == .enhanced {
+            transcribeEnhanced(samples, token: token)
+            return
+        }
         guard let surface = surface, surface.window != nil,
               let automatic = VoiceLanguage(rawValue: "auto") else {
             complete(.failure(RecordingError.modelUnavailable), token: token)
@@ -180,8 +251,46 @@ final class VoiceRecorder: ObservableObject {
         }
     }
 
+    private func transcribeEnhanced(_ samples: [Float], token: UUID) {
+        guard #available(iOS 18.0, *) else {
+            complete(.failure(IndicFlexInstallError.unsupported), token: token)
+            return
+        }
+        guard let directory = try? IndicFlexModelFiles.modelDirectory() else {
+            complete(.failure(IndicFlexInstallError.notInstalled), token: token)
+            return
+        }
+        let service = service()
+        enhancedResident = true
+        work = Task { [weak self] in
+            do {
+                let response = try await service.transcribe(samples: samples, directory: directory) { phase in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == token, self.processing else { return }
+                        switch phase {
+                        case .preparing: self.status = "Preparing enhanced voice…"
+                        case .transcribing(let fraction):
+                            self.status = fraction > 0 ? "Transcribing locally… \(Int(fraction * 100))%" : "Transcribing locally…"
+                        }
+                    }
+                }
+                guard let self, self.generation == token, !Task.isCancelled else { return }
+                let text = VoiceText.romanize(response.text, language: .automatic)
+                let note = response.completedWindows < response.totalWindows
+                    ? "Some of the recording may be missing. Review before sending."
+                    : "Review your text before sending."
+                self.complete(.success(VoiceRecognitionResult(text: text, requiresReview: true, reviewReason: note)), token: token)
+            } catch {
+                guard let self, self.generation == token, !Task.isCancelled else { return }
+                self.releaseEnhanced()
+                self.complete(.failure(error), token: token)
+            }
+        }
+    }
+
     private func complete(_ result: Result<VoiceRecognitionResult, Error>, token: UUID) {
         guard generation == token else { return }
+        work = nil
         webVoice.cancel()
         warmStarted = false
         processing = false
@@ -199,6 +308,7 @@ final class VoiceRecorder: ObservableObject {
         generation = UUID()
         work?.cancel()
         work = nil
+        releaseEnhanced()
         webVoice.cancel()
         warmStarted = false
         requestingPermission = false
@@ -272,6 +382,7 @@ struct VoiceDictationView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = VoiceRecorder()
+    @ObservedObject private var installer = IndicFlexInstaller.shared
 
     var body: some View {
         NavigationStack {
@@ -282,6 +393,14 @@ struct VoiceDictationView: View {
                     Text("English · Hinglish · Gujlish")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    IndicFlexDownloadPanel(modelInUse: model.busy || model.enhancedResident)
+                    Picker("Voice model", selection: Binding(get: { model.mode }, set: { model.chooseMode($0) })) {
+                        ForEach(VoiceRecorder.VoiceMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(model.busy || installer.busy)
+                    Text(model.mode == .enhanced ? "Enhanced voice is processed in the app. Review and send to the keyboard when finished." : "Quick voice uses the small bundled model. Keyboard voice always uses Quick.")
+                        .font(.caption).foregroundStyle(.secondary)
                     if !model.permissionGranted {
                         Button {
                             if model.permissionDenied {
@@ -307,7 +426,7 @@ struct VoiceDictationView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(model.recording ? .red : .accentColor)
-                        .disabled(model.processing || model.requestingPermission || !model.hasModel || !model.permissionGranted)
+                        .disabled(model.processing || model.requestingPermission || installer.busy || !model.hasModel || !model.permissionGranted)
                         if model.busy {
                             Button("Cancel") { model.cancel() }
                                 .buttonStyle(.bordered)
@@ -315,7 +434,7 @@ struct VoiceDictationView: View {
                     }
                     HStack(spacing: 8) {
                         if model.processing || model.requestingPermission { ProgressView().controlSize(.small) }
-                        Text(model.hasModel ? model.status : "Offline voice assets missing. Reinstall the full IPA.")
+                        Text(model.hasModel ? model.status : model.mode == .enhanced ? "Download the enhanced model or choose Quick." : "Offline voice assets missing. Reinstall the full IPA.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -350,7 +469,7 @@ struct VoiceDictationView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { model.cancel(); dismiss() } } }
         }
-        .onAppear { model.refreshPermission() }
+        .onAppear { model.refreshPermission(); model.refreshModelChoice() }
         .onChange(of: scenePhase) { phase in
             if phase == .background { model.cancel() }
             if phase == .active { model.refreshPermission() }
@@ -359,6 +478,8 @@ struct VoiceDictationView: View {
             let raw = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if raw == AVAudioSession.InterruptionType.began.rawValue { model.cancel() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in model.memoryWarning() }
+        .onChange(of: installer.state) { _ in model.refreshModelChoice() }
         .onDisappear { model.cancel() }
     }
 }
