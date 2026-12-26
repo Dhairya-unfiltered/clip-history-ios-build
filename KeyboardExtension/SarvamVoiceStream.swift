@@ -221,7 +221,10 @@ final class SarvamVoiceStream: NSObject, URLSessionWebSocketDelegate {
         if socket === webSocketTask { fail(.incomplete) }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if socket === task, error != nil { fail(.network) }
+        if socket === task, error != nil {
+            let status = (task.response as? HTTPURLResponse)?.statusCode
+            fail([401, 402, 403, 429].contains(status ?? 0) ? .unavailable : .network)
+        }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
