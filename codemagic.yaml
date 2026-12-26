@@ -1,0 +1,39 @@
+workflows:
+  cliphistory-unsigned:
+    name: ClipHistory unsigned IPA (manual)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      node: 22
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Core and voice regression
+        script: |
+          bash scripts/test-clipboard-core.sh
+          node Tests/VoiceCaptureInteractionTest.js
+          swiftc Shared/VoiceText.swift Tests/VoiceTextTests.swift -o /tmp/voice-text-test
+          /tmp/voice-text-test
+          swiftc -framework Security Shared/SarvamKeyStore.swift KeyboardExtension/SarvamVoiceStream.swift Tests/SarvamVoiceEnvelopeTests.swift -o /tmp/sarvam-voice-tests
+          /tmp/sarvam-voice-tests
+      - name: Verify bundled local voice assets
+        script: |
+          bash scripts/prepare-shruti-assets.sh
+          mkdir -p /tmp/clip-shruti-fixtures
+          say -o /tmp/clipvoice.aiff "Please send the blue report tomorrow."
+          afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/clipvoice.aiff /tmp/clipvoice.wav
+          python3 -c 'import wave; w=wave.open("/tmp/clipvoice.wav","rb"); assert w.getframerate()==16000 and w.getnchannels()==1 and w.getsampwidth()==2; open("/tmp/clip-shruti-fixtures/english.pcm","wb").write(w.readframes(w.getnframes()))'
+          say -o /tmp/clipvoice-long.aiff "Today I finished the blue report and sent it to the team. Tomorrow I will check the results and prepare the next presentation for our weekly meeting."
+          afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/clipvoice-long.aiff /tmp/clipvoice-long.wav
+          python3 -c 'import wave; w=wave.open("/tmp/clipvoice-long.wav","rb"); open("/tmp/clip-shruti-fixtures/english-long.pcm","wb").write(w.readframes(w.getnframes()))'
+          node Tests/ShrutiPageTest.cjs /tmp/clip-shruti-fixtures
+          swiftc -framework AppKit -framework WebKit Tests/ShrutiWebKitSmoke.swift -o /tmp/shruti-webkit
+          /tmp/shruti-webkit /tmp/clip-shruti-fixtures/english.pcm
+          /tmp/shruti-webkit /tmp/clip-shruti-fixtures/english-long.pcm paragraph
+      - name: Build unsigned IPA
+        script: bash scripts/build-unsigned-ipa.sh
+      - name: Inspect IPA
+        script: unzip -l build/ClipboardHistory-unsigned.ipa
+    artifacts:
+      - build/ClipboardHistory-unsigned.ipa
