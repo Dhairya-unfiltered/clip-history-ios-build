@@ -2,7 +2,13 @@ import UIKit
 import WebKit
 import AVFoundation
 
-/// Experimental, consent-gated WebKit microphone. No remote web content, recording file, or network inference.
+struct VoiceRecognitionResult {
+    let text: String
+    let requiresReview: Bool
+    let reviewReason: String?
+}
+
+/// Consent-gated local WebKit microphone. Native Sarvam transport sends PCM only during explicit sessions.
 final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     enum State: Equatable {
         case idle
@@ -22,10 +28,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private weak var hostContainer: UIView?
     private weak var voiceStack: UIStackView?
     private weak var captureSlot: UIView?
-    private weak var warmSlot: UIView?
-    private var wasmEngine: KeyboardVoiceWASM?
+    
     private var sarvamStream: SarvamVoiceStream?
-    private var sarvamPreparing = false
     private var sarvamStopRequested = false
     private var heartbeat: Timer?
     private var timer: Timer?
@@ -33,15 +37,12 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var memoryObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var id = UUID()
-    private var language: VoiceLanguage = .english
-    private var frames = [Float]()
     private var stopping = false
     private var initialNavigationAllowed = false
     private var permissionWasRequested = false
     private let host = "cliphistory-voice.invalid"
-    private let maximumFrames = 480000 // 30 seconds at 16 kHz, mono; explicit Stop can finish earlier.
 
-    /// Separate experimental cloud path: only call from a visible cloud-consent confirmation.
+    /// Sarvam-only voice path; explicit BYOK consent precedes capture.
     /// Uses a user-entered device-only Keychain API key; no developer credential or relay.
     func startSarvam(in container: UIView, explicitConsent: Bool,
                     key: String,
@@ -51,19 +52,17 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         self.onResult = onResult
         guard explicitConsent, SarvamKeyStore.valid(key) else { fail(SarvamVoiceError.consentRequired.localizedDescription); return }
         guard container.window != nil else { fail("Keyboard not visible. Try the mic again."); return }
-        guard !microphoneDenied else { fail("Mic denied. Open ClipHistory → Voice → Enable microphone."); return }
+        guard !microphoneDenied else { fail("Mic denied. Open ClipHistory → Voice or enable Mic in iOS Settings."); return }
         let stream = SarvamVoiceStream()
         sarvamStream = stream
-        sarvamPreparing = true
         sarvamStopRequested = false
         transition(.starting)
         stream.start(explicitConsent: explicitConsent, key: key, onReady: { [weak self, weak stream, weak container] in
             guard let self, let stream, self.sarvamStream === stream else { return }
             guard let container, container.window != nil else { self.fail("Keyboard hidden. Recording cancelled."); return }
-            self.sarvamPreparing = false
             // The transport is ready before opening the microphone; no early words dropped.
             self.state = .idle
-            self.start(in: container, language: .automatic, onState: onState, onResult: onResult)
+            self.start(in: container, onState: onState, onResult: onResult)
         }, completion: { [weak self, weak stream] result in
             guard let self, let stream, self.sarvamStream === stream else { return }
             switch result {
@@ -72,8 +71,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
                 guard !VoiceText.hasNativeScript(roman), !roman.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     self.fail("Sarvam transcript could not be rendered. Nothing inserted."); return
                 }
-                // Always review cloud output until accuracy and device tests pass.
-                self.deliver(VoiceRecognitionResult(text: roman, requiresReview: true, reviewReason: "Review Sarvam transcript before inserting."))
+                // A confirmed Stop can insert only at the unchanged destination.
+                self.deliver(VoiceRecognitionResult(text: roman, requiresReview: false, reviewReason: nil))
             case .failure(let error): self.fail(error.localizedDescription)
             }
         })
@@ -81,45 +80,36 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     /// Invoke on the main thread in direct response to tapping the keyboard mic.
     /// The provided container must be visible, with room for the consent/recording status.
-    func start(in container: UIView, language: VoiceLanguage,
+    private func start(in container: UIView,
                onState: @escaping (State) -> Void, onResult: @escaping (VoiceRecognitionResult) -> Void) {
         guard !busy else { return }
         self.onState = onState
         self.onResult = onResult
-        self.language = language
         self.hostContainer = container
         self.id = UUID()
-        self.frames.removeAll(keepingCapacity: false)
         self.stopping = false
         self.permissionWasRequested = false
         guard container.window != nil else { fail("Keyboard not visible. Try the mic again."); return }
-        guard sarvamStream != nil || KeyboardVoiceWASM.isBundled else {
-            fail("Offline voice model assets missing. Reinstall the full IPA."); return
-        }
+        guard sarvamStream != nil else { fail("Sarvam session not ready."); return }
         // Use the audio recording permission (the same API as the working
         // public WebKit keyboard demo), not camera/capture-session authorization.
         // A user may grant the containing app's microphone permission once.
         guard !microphoneDenied else {
-            fail("Mic denied. Open ClipHistory → Voice → Enable microphone, then return here."); return
+            fail("Mic denied. Open ClipHistory → Voice or enable Mic in iOS Settings, then return here."); return
         }
         // An extension may be unable to observe the containing app permission state.
         // Do not turn .undetermined into a permanent block: WebKit and iOS still
         // enforce the system grant, and this attempt requires a deliberate mic tap.
-        // Two visible slots inside the reserved panel. Start with only capture;
-        // reveal model preparation after microphone reports started.
+        // The visible capture panel is reserved for the microphone only.
         let stack = UIStackView(frame: container.bounds)
         stack.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         stack.axis = .vertical
         stack.distribution = .fillEqually
         let captureSlot = UIView()
-        let warmSlot = UIView()
         stack.addArrangedSubview(captureSlot)
-        stack.addArrangedSubview(warmSlot)
-        warmSlot.isHidden = true
         container.addSubview(stack)
         self.voiceStack = stack
         self.captureSlot = captureSlot
-        self.warmSlot = warmSlot
         stack.layoutIfNeeded()
         let config = WKWebViewConfiguration()
         config.processPool = WKProcessPool()
@@ -146,15 +136,6 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self = self, self.id == token else { return }
-            // If optional warming caused pressure, drop it and preserve the actual
-            // recording; try a cold model only after Stop.
-            if self.state == .recording, let warm = self.wasmEngine {
-                warm.cancel()
-                self.wasmEngine = nil
-                self.warmSlot?.isHidden = true
-                self.voiceStack?.layoutIfNeeded()
-                return
-            }
             self.fail("Not enough memory for keyboard voice. Try a shorter recording.")
         }
         interruptionObserver = NotificationCenter.default.addObserver(
@@ -190,7 +171,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             return
         }
         stopping = true
-        if sarvamStream != nil { sarvamStopRequested = true }
+        sarvamStopRequested = true
         timer?.invalidate()
         timer = nil
         let token = id
@@ -244,20 +225,15 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     private func dispose() {
         closeWebCapture()
-        wasmEngine?.cancel()
-        wasmEngine = nil
         sarvamStream?.cancel()
         sarvamStream = nil
-        sarvamPreparing = false
         sarvamStopRequested = false
         voiceStack?.removeFromSuperview()
         voiceStack = nil
         captureSlot = nil
-        warmSlot = nil
         hostContainer = nil
         id = UUID()
         stopping = false
-        frames.removeAll(keepingCapacity: false)
         if let observer = memoryObserver { NotificationCenter.default.removeObserver(observer) }
         memoryObserver = nil
         if let observer = interruptionObserver { NotificationCenter.default.removeObserver(observer) }
@@ -268,7 +244,6 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         heartbeat?.invalidate()
         timer?.invalidate()
         stopTimer?.invalidate()
-        wasmEngine?.cancel()
         sarvamStream?.cancel()
         if let observer = memoryObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = interruptionObserver { NotificationCenter.default.removeObserver(observer) }
@@ -338,30 +313,21 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             let token = id
             timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
                 if let self = self, self.id == token {
-                    if self.sarvamStream != nil { self.fail(SarvamVoiceError.limit.localizedDescription) }
-                    else { self.stop() }
+                    self.fail(SarvamVoiceError.limit.localizedDescription)
                 }
             }
-            if sarvamStream == nil { startWarming() }
         case "pcm":
             guard state == .recording, let encoded = body["data"] as? String,
                   encoded.utf8.count <= 12000,
                   let data = Data(base64Encoded: encoded), data.count % 2 == 0 else { return }
-            if let sarvamStream { sarvamStream.append(data); return }
-            let bytes = [UInt8](data)
-            let limit = min(bytes.count / 2, maximumFrames - frames.count)
-            for i in 0..<max(0, limit) {
-                let value = UInt16(bytes[i * 2]) | (UInt16(bytes[i * 2 + 1]) << 8)
-                frames.append(Float(Int16(bitPattern: value)) / 32768)
-            }
-            if frames.count >= maximumFrames { stop() }
+            sarvamStream?.append(data)
         case "done":
             guard state == .recording else { return }
             process()
         case "unavailable":
             let reason = (body["data"] as? String ?? "UnknownError").prefix(60)
             if microphoneDenied || !microphoneGranted {
-                fail("Mic permission missing. Open ClipHistory → Voice → Enable microphone.")
+                fail("Mic permission missing. Open ClipHistory → Voice or enable Mic in iOS Settings.")
             } else if reason.contains("NotAllowedError") || reason.contains("SecurityError") {
                 fail("iOS blocked keyboard recording [\(reason)]. Use Voice in ClipHistory, or retry here.")
             } else {
@@ -374,69 +340,12 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }
     }
 
-    /// Model preparation begins only after the actual microphone reports started.
-    /// If warming fails, the recording continues; there is no forced app switch.
-    private func startWarming() {
-        guard state == .recording, KeyboardVoiceWASM.isBundled, wasmEngine == nil,
-              let panel = warmSlot, panel.window != nil else { return }
-        let token = id
-        let engine = KeyboardVoiceWASM()
-        wasmEngine = engine
-        panel.isHidden = false
-        voiceStack?.layoutIfNeeded()
-        engine.prepare(in: panel, language: language) { [weak self, weak engine] result in
-            guard let self = self, let engine = engine, self.id == token,
-                  self.wasmEngine === engine, self.state == .recording else { return }
-            if case .failure = result {
-                self.wasmEngine = nil
-                self.warmSlot?.isHidden = true
-                self.voiceStack?.layoutIfNeeded()
-            }
-            // On success, keep the context ready while this visible capture remains active.
-        }
-    }
-
     private func process() {
         closeWebCapture()
         stopping = false
-        if let sarvamStream {
-            guard sarvamStopRequested else { fail(SarvamVoiceError.incomplete.localizedDescription); return }
-            transition(.processing)
-            sarvamStream.stop()
-            return
-        }
-        guard frames.count >= 5600 else { fail("No clear speech detected. Try again."); return }
-        let utterance = frames
-        frames.removeAll(keepingCapacity: false)
-        // Prefer the same prewarmed WebKit model. If warming failed or wasn't available,
-        // start a cold model only now, after all microphone capture has stopped.
-        if KeyboardVoiceWASM.isBundled, let panel = warmSlot, panel.window != nil {
-            let token = id
-            captureSlot?.isHidden = true
-            panel.isHidden = false
-            voiceStack?.layoutIfNeeded()
-            transition(.processing)
-            let completion: (Result<VoiceRecognitionResult, Error>) -> Void = { [weak self] result in
-                guard let self = self, self.id == token else { return }
-                self.wasmEngine = nil
-                switch result {
-                case .success(let recognition):
-                    self.deliver(recognition)
-                case .failure(let error):
-                    // Empty audio or engine failure is an error, not an uncertain transcription.
-                    self.fail(error.localizedDescription)
-                }
-            }
-            if let engine = wasmEngine {
-                engine.transcribe(samples: utterance, completion: completion)
-            } else {
-                let engine = KeyboardVoiceWASM()
-                wasmEngine = engine
-                engine.start(in: panel, samples: utterance, language: language, completion: completion)
-            }
-        } else {
-            fail("Offline voice model could not open. Tap Retry.")
-        }
+        guard let sarvamStream, sarvamStopRequested else { fail(SarvamVoiceError.incomplete.localizedDescription); return }
+        transition(.processing)
+        sarvamStream.stop()
     }
 
     private func deliver(_ text: VoiceRecognitionResult) {
@@ -452,8 +361,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
 <!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; media-src 'none'; img-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
-<style>html,body{margin:0;padding:0;background:transparent;color:#555;font:13px -apple-system,sans-serif;height:100%;overflow:hidden}button{border:0;border-radius:7px;padding:5px 10px;font:600 12px -apple-system,sans-serif;background:#007aff;color:white}button[hidden]{display:none}body{display:flex;align-items:center;justify-content:center}#label{display:flex;align-items:center;gap:8px}.dot{width:9px;height:9px;border-radius:100%;background:#f24b48} @media(prefers-color-scheme:dark){body{color:#ddd}}</style>
-</head><body><div id="label"><span class="dot"></span><span id="status">Preparing microphone…</span><button id="resume" hidden>Start mic</button></div>
+<style>html,body{margin:0;padding:0;background:transparent;color:#555;font:13px -apple-system,sans-serif;height:100%;overflow:hidden}button{border:0;border-radius:7px;padding:5px 10px;font:600 12px -apple-system,sans-serif;background:#007aff;color:white}button[hidden]{display:none}body{display:flex;align-items:center;justify-content:center}#label{display:flex;align-items:center;gap:6px;flex-direction:column}#wave{display:flex;gap:4px;align-items:center;height:44px}.bar{width:5px;height:8px;border-radius:4px;background:currentColor;transition:height 80ms linear} @media(prefers-color-scheme:dark){body{color:#ddd}}</style>
+</head><body><div id="label"><div id="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><span id="status"></span><button id="resume" hidden>Start mic</button></div>
 <script>
 (() => {
   'use strict';
@@ -461,6 +370,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
   let beat = 0, started = 0, watch = null, hardStop = null, phase = 0, sum = 0, count = 0;
   let audioSession = null, previousAudioType = 'auto';
   const resumeButton=document.getElementById("resume");
+  const bars = Array.from(document.querySelectorAll?.(".bar") || []);
   const set = s => { document.getElementById('status').textContent = s; };
   const send = (id,type,data) => { try { window.webkit.messageHandlers.clipVoice.postMessage({id,type,data}); } catch(_){} };
   function end(id, reason, detail = null) {
@@ -516,6 +426,9 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
       processor.onaudioprocess = e => {
         if (active !== id) return;
         const input = e.inputBuffer.getChannelData(0);
+        let energy=0; for(let i=0;i<input.length;i++) energy+=input[i]*input[i];
+        const level=Math.min(1,Math.sqrt(energy/Math.max(1,input.length))*12);
+        bars.forEach((bar,i)=>{const taper=1-Math.abs(i-4)/6;bar.style.height=(7+37*level*taper)+"px";});
         const out = [];
         for (let i=0;i<input.length;i++) {
           sum += input[i]; count++; phase += targetRate;
@@ -534,7 +447,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
           if(!started) {
             started=performance.now(); beat=started;
             hardStop=setTimeout(()=>end(id,'done'),30000);
-            set('Listening • Stop anytime (30s max)'); send(id,'started',null);
+            set(''); send(id,'started',null);
           }
           send(id,'pcm',btoa(String.fromCharCode.apply(null,bytes)));
         }
@@ -549,7 +462,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
       watch = setInterval(() => {
         if(active === id && performance.now()-beat > 3500) end(id,'cancelled','heartbeat-expired');
       }, 500);
-      set('Waiting for microphone audio…');
+      set('');
     } catch(error) {
       // Do not log voice data; surface only the browser error class.
       end(id,'unavailable',String(error?.name || 'UnknownError').slice(0,60));

@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: 5.0
     IPHONEOS_DEPLOYMENT_TARGET: 16.4
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: 1.5.2
-    CURRENT_PROJECT_VERSION: 11
+    MARKETING_VERSION: 1.6.0
+    CURRENT_PROJECT_VERSION: 12
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
 
@@ -28,7 +28,6 @@ targets:
       - path: Shared/VoiceText.swift
       - path: Shared/SarvamKeyStore.swift
       - path: Shared/WordDictionaryTransfer.swift
-      - path: KeyboardExtension/KeyboardVoiceWASM.swift
       - path: KeyboardExtension/KeyboardVoiceSession.swift
       - path: KeyboardExtension/SarvamVoiceStream.swift
       - path: SharedResources/EmojiCatalog.json
@@ -39,7 +38,6 @@ targets:
       - path: ClipboardHistoryApp
         excludes:
           - Info.plist
-          - VoiceSpeechEngine.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.clipboardhistory.app
@@ -72,9 +70,6 @@ targets:
       - path: Shared/LearnedWords.swift
       - path: Shared/KeyboardTypingRules.swift
       - path: Shared/KeyboardInteractionRules.swift
-      - path: VoiceWASMAssets
-        type: folder
-        buildPhase: resources
       - path: KeyboardExtension
         excludes:
           - Info.plist

@@ -6,6 +6,11 @@ enum SarvamKeyStore {
     static func valid(_ key: String) -> Bool {
         (8...512).contains(key.utf8.count) && key.unicodeScalars.allSatisfy { (0x21...0x7e).contains($0.value) }
     }
+    /// Exact byte comparison only; never suppress unrelated clipboard material.
+    static func matchesSavedKey(_ text: String) -> Bool {
+        guard text.utf8.count <= 512, let key = load() else { return false }
+        return text.utf8.elementsEqual(key.utf8)
+    }
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "ClipHistory.Sarvam.personal",

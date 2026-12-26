@@ -9,7 +9,7 @@ enum SarvamEnvelope {
     static func audio(_ pcm: Data) -> String {
         #"{"event":"audio_input","audio":""# + pcm.base64EncodedString() + #""}"#
     }
-    enum Event: Equatable { case begin(String), intermediate, final(String), end(String, Int?), failed, invalid, ignored }
+    enum Event: Equatable { case begin(String), intermediate, final(String), end(String, Int?), failed, auth, quota, rateLimit, invalid, ignored }
     static func parse(_ message: String) -> Event {
         guard message.utf8.count <= 131_072, let data = message.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -19,7 +19,14 @@ enum SarvamEnvelope {
             guard let id = obj["request_id"] as? String, !id.isEmpty else { return .invalid }
             return .begin(id)
         case "transcript.partial", "transcript.final": return .intermediate
-        case "error": return .failed
+        case "error":
+            let code = obj["code"] as? String ?? ""
+            switch code {
+            case "insufficient_quota_error", "insufficient_quota", "quota_exceeded": return .quota
+            case "authentication_error", "invalid_api_key", "unauthorized", "invalid_subscription_key": return .auth
+            case "rate_limit_error", "rate_limit_exceeded": return .rateLimit
+            default: return .failed
+            }
         case "dictation.final":
             guard (obj["degraded"] == nil || obj["degraded"] is NSNull),
                   obj["utterance_idx"] as? Int == 0,
@@ -34,11 +41,14 @@ enum SarvamEnvelope {
 }
 
 enum SarvamVoiceError: LocalizedError {
-    case consentRequired, unavailable, network, overloaded, timeout, incomplete, empty, limit
+    case consentRequired, unavailable, auth, quota, rateLimit, network, overloaded, timeout, incomplete, empty, limit
     var errorDescription: String? {
         switch self {
         case .consentRequired: return "Choose Sarvam voice and confirm before recording."
-        case .unavailable: return "Sarvam unavailable or key/credits rejected. Nothing inserted."
+        case .unavailable: return "Sarvam could not finish. Tap the mic to retry."
+        case .auth: return "Sarvam rejected your API key. Replace it in setup."
+        case .quota: return "Sarvam credits exhausted. Check Billing, then retry or replace your key."
+        case .rateLimit: return "Sarvam rate limit reached. Try again shortly."
         case .network: return "Sarvam voice connection failed. Nothing inserted."
         case .overloaded: return "Network too slow for live voice. Nothing inserted."
         case .timeout: return "Sarvam voice timed out. Nothing inserted."
@@ -165,6 +175,9 @@ final class SarvamVoiceStream: NSObject, URLSessionWebSocketDelegate {
                     switch SarvamEnvelope.parse(text) {
                     case .intermediate, .ignored: continue
                     case .failed: self.fail(.unavailable); return
+                    case .auth: self.fail(.auth); return
+                    case .quota: self.fail(.quota); return
+                    case .rateLimit: self.fail(.rateLimit); return
                     case .invalid: self.fail(.incomplete); return
                     case .begin(let requestID):
                         guard self.state == .connecting, self.requestID == nil else { self.fail(.incomplete); return }
@@ -223,7 +236,12 @@ final class SarvamVoiceStream: NSObject, URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if socket === task, error != nil {
             let status = (task.response as? HTTPURLResponse)?.statusCode
-            fail([401, 402, 403, 429].contains(status ?? 0) ? .unavailable : .network)
+            switch status ?? 0 {
+            case 401, 403: fail(.auth)
+            case 402: fail(.quota)
+            case 429: fail(.rateLimit)
+            default: fail(.network)
+            }
         }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

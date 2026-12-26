@@ -219,6 +219,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
         let snapshot = clipboard.read()
         switch snapshot.content {
         case .text(let text) where !text.isEmpty:
+            if SarvamKeyStore.matchesSavedKey(text) { lastChange = snapshot.count; blockedChange = nil; return }
             do {
                 let candidate = try committedBatch.capturing(text)
                 try commit(candidate)
@@ -240,6 +241,18 @@ final class CaptureMonitor: NSObject, ObservableObject {
             lastChange = snapshot.count
             blockedChange = nil
         }
+    }
+
+    /// Remove exactly the saved credential from this isolated floating batch.
+    func scrubExactSecret(_ text: String) -> Bool {
+        guard !hasUnreadableSession else { return false }
+        let ids = Set(items.filter { $0.text.utf8.elementsEqual(text.utf8) }.map(\.id))
+        guard !ids.isEmpty else { return true }
+        do {
+            try commit(committedBatch.removing(ids), allowRecovery: true)
+            renderFrame()
+            return true
+        } catch { return false }
     }
 
     func remove(_ ids: Set<UUID>) {

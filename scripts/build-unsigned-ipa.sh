@@ -11,9 +11,6 @@ IPA_PATH="$BUILD_DIR/ClipboardHistory-unsigned.ipa"
 cd "$ROOT_DIR"
 
 bash scripts/test-clipboard-core.sh
-if [ ! -s VoiceWASMAssets/shruti-hi-bytes.js ] || [ ! -s VoiceWASMAssets/shruti-gu-bytes.js ] || [ ! -s VoiceWASMAssets/needle.js ]; then bash scripts/prepare-shruti-assets.sh; fi
-# Purge stale generated generic-model assets from older development builds.
-rm -f VoiceWASMAssets/clip-voice.js VoiceWASMAssets/clip-model.js VoiceWASMAssets/infer.js
 
 rm -rf "$BUILD_DIR"
 swift scripts/generate-app-icon.swift ClipboardHistoryApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png
@@ -38,10 +35,7 @@ test -s "$APP_PATH/Assets.car"
 test ! -e "$APP_PATH/ggml-small-q5_1.bin"
 test ! -e "$APP_PATH/Frameworks/whisper.framework"
 test ! -e "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/ggml-tiny-q5_1.bin"
-test ! -e "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/VoiceWASMAssets/clip-model.js"
-for asset in index.html needle.js shruti-wasm-bytes.js shruti-hi-bytes.js shruti-gu-bytes.js shruti.js SHRUTI-LICENSES.txt; do
-  test -s "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/VoiceWASMAssets/$asset"
-done
+test ! -e "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/VoiceWASMAssets"
 test -s "$APP_PATH/PlugIns/ClipboardHistoryKeyboard.appex/EmojiCatalog.json"
 
 rm -rf "$IPA_STAGE"

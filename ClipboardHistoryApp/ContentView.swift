@@ -41,7 +41,7 @@ struct ContentView: View {
             List {
                 Section {
                     Button { showVoice = true } label: {
-                        toolRow("Offline voice", detail: monitor.isActive || monitor.isStarting ? "Stop floating capture first" : "Dictate without internet", icon: "mic")
+                        toolRow("Voice", detail: monitor.isActive || monitor.isStarting ? "Stop floating capture first" : "Sarvam dictation", icon: "mic")
                     }
                     .buttonStyle(.plain)
                     .disabled(monitor.isActive || monitor.isStarting)
@@ -83,7 +83,7 @@ struct ContentView: View {
                 EmojiShortcutView(sharedHistory: monitor.sharedHistory, transfer: monitor.exportToKeyboard)
             }
             .sheet(isPresented: $preferences) { settings }
-            .sheet(isPresented: $showVoice) { VoiceDictationView() }
+            .sheet(isPresented: $showVoice) { VoiceDictationView(scrubFloating: { monitor.scrubExactSecret($0) }) }
             .alert("Send captured clips?", isPresented: $confirmSend) {
                 Button("Send") { monitor.exportToKeyboard() }
                 Button("Cancel", role: .cancel) {}

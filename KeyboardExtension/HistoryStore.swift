@@ -327,6 +327,9 @@ final class HistoryStore {
         }
     }
     private func merge(_ item: HistoryItem, recopy: Bool) throws {
+        #if os(iOS)
+        if SarvamKeyStore.matchesSavedKey(item.text) { return }
+        #endif
         guard !item.isPreviewOnly else { throw StoreError.previewOnly }
         let body = Data(item.text.utf8)
         guard !body.isEmpty else { return }
@@ -448,10 +451,39 @@ final class HistoryStore {
     }
     private func captureWork(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
+        #if os(iOS)
+        if SarvamKeyStore.matchesSavedKey(text) { return true }
+        #endif
         return perform {
             guard text.utf8.count <= Self.maxClipBytes else { throw StoreError.oversized }
             _ = try db()
             try transaction { try merge(HistoryItem(id: UUID(), text: text, capturedAt: Date()), recopy: true) }
+            try refresh(force: true)
+        }
+    }
+    /// Remove only exact credential bytes from all pages. No secret tombstone.
+    @discardableResult func scrubExactSecret(_ text: String) -> Bool { worker.sync { scrubExactSecretWork(text) } }
+    func scrubExactSecretAsync(_ text: String, completion: @escaping (Bool) -> Void) {
+        asynchronous({ self.scrubExactSecretWork(text) }, completion)
+    }
+    private func scrubExactSecretWork(_ text: String) -> Bool {
+        guard !text.isEmpty, text.utf8.count <= 512 else { return false }
+        return perform {
+            _ = try db()
+            let bytes = Data(text.utf8), digest = Self.digest(bytes)
+            try transaction {
+                try statement("DELETE FROM clips WHERE digest=? AND body=?") { statement in
+                    try bind(digest, 1, statement)
+                    try bind(bytes, 2, statement)
+                    try stepDone(statement)
+                }
+                try statement("DELETE FROM tombstones WHERE digest=?") { statement in
+                    try bind(digest, 1, statement)
+                    try stepDone(statement)
+                }
+            }
+            // secure_delete already enabled; checkpoint old WAL pages best effort.
+            try? execute("PRAGMA wal_checkpoint(TRUNCATE)")
             try refresh(force: true)
         }
     }

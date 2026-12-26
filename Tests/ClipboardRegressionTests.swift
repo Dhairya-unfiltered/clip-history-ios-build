@@ -516,6 +516,16 @@ struct ClipboardRegressionTests {
             try check(next == .captured && store.items.map(\.text) == ["second snapshot", "first snapshot"], "new copy missed during async save")
         }
 
+        test("Credential scrub removes exact key only and survives reload") {
+            let f = try Fixture(), store = f.store()
+            let secret = "fixture-key-0123456789"
+            try check(store.capture("prefix " + secret) && store.capture(secret) && store.capture("unrelated"), "fixture write")
+            try check(store.scrubExactSecret(secret), "scrub failed")
+            try check(store.items.map(\.text).contains("prefix " + secret) && store.items.map(\.text).contains("unrelated") && !store.items.map(\.text).contains(secret), "scrub changed unrelated item or kept exact secret")
+            let reopened = f.store()
+            try check(reopened.reload() && !reopened.items.map(\.text).contains(secret), "secret returned after reload")
+        }
+
         test("Emoji catalog search, keywords, custom alias and typo fallback") {
             let data = try Data(contentsOf: URL(fileURLWithPath: "SharedResources/EmojiCatalog.json"))
             let catalog = EmojiCatalog(data: data, maxVersion: 16)

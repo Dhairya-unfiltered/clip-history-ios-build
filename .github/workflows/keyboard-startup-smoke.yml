@@ -12,7 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
-      - run: bash scripts/prepare-shruti-assets.sh
       - name: Install and interact with actual keyboard extension
         run: bash scripts/test-keyboard-ui.sh
       - name: Summarize crash and UI evidence

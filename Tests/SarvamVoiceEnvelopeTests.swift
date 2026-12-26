@@ -16,6 +16,9 @@ import Foundation
         precondition(SarvamEnvelope.parse(#"{"event":"dictation.final","utterance_idx":1,"text":"bad"}"#) == .invalid)
         precondition(SarvamEnvelope.parse(#"{"event":"session.end","request_id":"x","total_utterances":1}"#) == .end("x", 1))
         precondition(SarvamEnvelope.parse(#"{"event":"error","code":"audio_lost"}"#) == .failed)
+        precondition(SarvamEnvelope.parse(#"{"event":"error","code":"insufficient_quota_error"}"#) == .quota)
+        precondition(SarvamEnvelope.parse(#"{"event":"error","code":"invalid_api_key"}"#) == .auth)
+        precondition(SarvamEnvelope.parse(#"{"event":"error","code":"rate_limit_exceeded"}"#) == .rateLimit)
         precondition(!SarvamKeyStore.valid("short") && !SarvamKeyStore.valid("abc\r\n123456") && SarvamKeyStore.valid("fixture-123456"))
         print("PASS: Sarvam 16k manual wire, safe header shape, final transcript and degraded/incomplete errors")
     }

@@ -1,368 +1,142 @@
 import SwiftUI
-import AVFoundation
 import UIKit
+import AVFoundation
 
-@MainActor
-final class VoiceRecorder: ObservableObject {
+@MainActor final class SarvamAppVoiceModel: ObservableObject {
+    @Published var status = ""
+    @Published var hasKey = SarvamKeyStore.load() != nil
+    @Published var editingKey = SarvamKeyStore.load() == nil
+    @Published var savingKey = false
+    @Published var state: KeyboardVoiceSession.State = .idle
     @Published var transcript = ""
-    @Published private(set) var recording = false
-    @Published private(set) var processing = false
-    @Published private(set) var requestingPermission = false
-    @Published private(set) var status = "Ready"
-    @Published private(set) var permissionGranted = false
-    @Published private(set) var permissionDenied = false
-
-    private let webVoice = KeyboardVoiceWASM(maximumFrames: 480000)
-    private weak var surface: UIView?
-    private var warmStarted = false
-    private var recorder: AVAudioRecorder?
-    private var recordingURL: URL?
-    private var processingURL: URL?
-    private var timer: Timer?
-    private var work: Task<Void, Never>?
-    private var generation = UUID()
-
-    var busy: Bool { recording || processing || requestingPermission }
-    var hasModel: Bool { KeyboardVoiceWASM.isBundled && VoiceLanguage(rawValue: "auto") != nil }
-
-    func attachSurface(_ view: UIView) {
-        surface = view
-    }
-
-    func detachSurface(_ view: UIView) {
-        if surface === view {
-            cancel()
-            surface = nil
+    weak var container: UIView?
+    private var session: KeyboardVoiceSession?
+    var busy: Bool { state == .starting || state == .recording || state == .processing || savingKey }
+    func save(_ key: String, scrubFloating: @escaping (String) -> Bool) {
+        guard !savingKey, SarvamKeyStore.save(key) else { status = "Invalid key or Keychain unavailable."; return }
+        savingKey = true
+        status = "Saving privately…"
+        HistoryStore.shared.scrubExactSecretAsync(key) { [weak self] ok in
+            let scrubbed = ok && scrubFloating(key)
+            if !scrubbed { _ = SarvamKeyStore.remove() }
+            guard let self else { return }
+            self.savingKey = false
+            guard scrubbed else {
+                self.status = "Could not remove matching history. Key not enabled."
+                self.hasKey = false
+                self.editingKey = true
+                return
+            }
+            self.hasKey = true
+            self.editingKey = false
+            self.status = ""
         }
     }
-
-    func refreshPermission() {
-        let permission: AVAudioSession.RecordPermission = AVAudioSession.sharedInstance().recordPermission
-        permissionGranted = permission == .granted
-        permissionDenied = permission == .denied
-    }
-
-    /// First-time setup is independent of dictation: no audio is recorded.
-    func enableMicrophone() { requestPermission(recordAfterGrant: false) }
-
     func start() {
-        guard !busy else { return }
-        guard hasModel else { status = "Offline voice assets missing. Reinstall the full IPA."; return }
-        guard surface?.window != nil else { status = "Voice panel not ready. Tap Record again."; return }
-        requestPermission(recordAfterGrant: true)
-    }
-
-    private func requestPermission(recordAfterGrant: Bool) {
-        guard !busy else { return }
-        requestingPermission = true
-        status = "Checking microphone permission…"
-        generation = UUID()
-        let token = generation
-        let answer: (Bool) -> Void = { allowed in
-            Task { @MainActor [weak self] in
-                guard let self = self, self.generation == token else { return }
-                self.requestingPermission = false
-                self.refreshPermission()
-                if allowed {
-                    if recordAfterGrant { self.beginRecording() }
-                    else { self.status = "Microphone enabled. Return to your keyboard and tap its mic." }
-                } else { self.status = "Enable ClipHistory in Settings → Privacy & Security → Microphone." }
+        guard !busy, let container else { return }
+        guard let key = SarvamKeyStore.load() else { hasKey = false; editingKey = true; return }
+        transcript = ""
+        state = .starting
+        status = "Connecting…"
+        let granted: (Bool) -> Void = { [weak self, weak container] allowed in
+            Task { @MainActor in
+                guard let self, let container, self.state == .starting else { return }
+                guard allowed else { self.state = .idle; self.status = "Enable microphone in Settings and retry."; return }
+                let session = KeyboardVoiceSession()
+                self.session = session
+                session.startSarvam(in: container, explicitConsent: true, key: key, onState: { [weak self] state in
+                    guard let self else { return }
+                    self.state = state
+                    switch state {
+                    case .idle: self.status = ""
+                    case .starting: self.status = "Connecting…"
+                    case .recording: self.status = "Listening…"
+                    case .processing: self.status = "Transcribing…"
+                    case .failed(let error):
+                        self.status = error
+                        if error == SarvamVoiceError.auth.localizedDescription { self.editingKey = true }
+                    }
+                }, onResult: { [weak self] result in
+                    self?.transcript = result.text
+                    self?.status = "Review before sending."
+                })
             }
         }
-        if #available(iOS 17.0, *) {
-            AVAudioApplication.requestRecordPermission(completionHandler: answer)
-        } else {
-            AVAudioSession.sharedInstance().requestRecordPermission(answer)
-        }
+        if #available(iOS 17.0, *) { AVAudioApplication.requestRecordPermission(completionHandler: granted) }
+        else { AVAudioSession.sharedInstance().requestRecordPermission(granted) }
     }
-
-    private func beginRecording() {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
-        recordingURL = url
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement)
-            try session.setActive(true)
-            let capture = try AVAudioRecorder(url: url, settings: [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: 16000,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false
-            ])
-            guard capture.prepareToRecord() else { throw RecordingError.unreadable }
-            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-            // Enforce the engine's 30-second batch limit even if the UI timer fires late.
-            guard capture.record(forDuration: 30) else { throw RecordingError.unreadable }
-            recorder = capture
-            recording = true
-            transcript = ""
-            status = "Listening… Tap Stop when finished."
-            timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.stop() }
-            }
-            let token = generation
-            // Show model panel while recording, then warm weights/context in WebKit.
-            // This is model preparation only; PCM is not transferred until Stop.
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.generation == token, self.recording else { return }
-                self.warmModel()
-            }
-        } catch {
-            endAudio()
-            try? FileManager.default.removeItem(at: url)
-            recordingURL = nil
-            status = "Microphone couldn't start. Try again."
-        }
-    }
-
-    private func warmModel() {
-        guard let surface = surface, surface.window != nil,
-              let automatic = VoiceLanguage(rawValue: "auto") else { return }
-        let token = generation
-        warmStarted = true
-        webVoice.prepare(in: surface, language: automatic) { [weak self] result in
-            guard let self = self, self.generation == token else { return }
-            if case .failure = result {
-                // Preserve the actual recording. Try a cold engine only after Stop.
-                self.warmStarted = false
-            }
-        }
-    }
-
-    private func endAudio() {
-        timer?.invalidate()
-        timer = nil
-        recorder?.stop()
-        recorder = nil
-        recording = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
-
-    func stop() {
-        guard recording, let url = recordingURL else { return }
-        endAudio()
-        recordingURL = nil
-        processingURL = url
-        processing = true
-        status = "Transcribing locally…"
-        let token = generation
-        work = Task { [weak self] in
-            let audio = await Task.detached(priority: .userInitiated) { () -> Result<[Float], Error> in
-                // No recording is retained. Remove the protected temporary file as soon as it is read.
-                defer { try? FileManager.default.removeItem(at: url) }
-                return Result { try Self.readAudio(url) }
-            }.value
-            guard let self = self, self.generation == token else { return }
-            self.processingURL = nil
-            self.work = nil
-            switch audio {
-            case .success(let samples): self.transcribe(samples, token: token)
-            case .failure(let error): self.complete(.failure(error), token: token)
-            }
-        }
-    }
-
-    private func transcribe(_ samples: [Float], token: UUID) {
-        guard let surface = surface, surface.window != nil,
-              let automatic = VoiceLanguage(rawValue: "auto") else {
-            complete(.failure(RecordingError.modelUnavailable), token: token)
-            return
-        }
-        let finish: (Result<VoiceRecognitionResult, Error>) -> Void = { [weak self] result in
-            self?.complete(result, token: token)
-        }
-        if warmStarted {
-            webVoice.transcribe(samples: samples, completion: finish)
-        } else {
-            webVoice.start(in: surface, samples: samples, language: automatic, completion: finish)
-        }
-    }
-
-    private func complete(_ result: Result<VoiceRecognitionResult, Error>, token: UUID) {
-        guard generation == token else { return }
-        webVoice.cancel()
-        warmStarted = false
-        processing = false
-        switch result {
-        case .success(let recognition):
-            transcript = recognition.text
-            status = recognition.reviewReason ?? "Review your text."
-        case .failure(let error):
-            status = error.localizedDescription
-        }
-    }
-
-    func cancel() {
-        let wasBusy = busy
-        generation = UUID()
-        work?.cancel()
-        work = nil
-        webVoice.cancel()
-        warmStarted = false
-        requestingPermission = false
-        processing = false
-        if recorder != nil { endAudio() }
-        if let url = recordingURL { try? FileManager.default.removeItem(at: url) }
-        if let url = processingURL { try? FileManager.default.removeItem(at: url) }
-        recordingURL = nil
-        processingURL = nil
-        if wasBusy { status = "Stopped. Tap Record again." }
-    }
-
+    func stop() { session?.stop() }
+    func cancel() { session?.cancel(); session = nil; state = .idle; status = "" }
     func send() {
-        guard !busy else { return }
-        status = VoiceTransfer.send(transcript)
-            ? "Sent. Return to your text field and tap Paste in the ClipHistory keyboard within 5 minutes."
-            : "Couldn't send this text. Ensure it isn't empty or too long."
-    }
-
-    private enum RecordingError: LocalizedError {
-        case unreadable, empty, tooLong, modelUnavailable
-        var errorDescription: String? {
-            switch self {
-            case .unreadable: return "Couldn't read that recording. Please try again."
-            case .empty: return "No clear speech detected. Try again."
-            case .tooLong: return "Recording exceeded 30 seconds. Try a shorter one."
-            case .modelUnavailable: return "Offline voice model couldn't open. Tap Record to retry."
-            }
-        }
-    }
-
-    nonisolated private static func readAudio(_ url: URL) throws -> [Float] {
-        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
-        guard file.processingFormat.sampleRate == 16000, file.processingFormat.channelCount == 1,
-              file.length > 0 else { throw RecordingError.unreadable }
-        guard file.length <= 480000 else { throw RecordingError.tooLong }
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)) else {
-            throw RecordingError.unreadable
-        }
-        try file.read(into: buffer)
-        guard let channel = buffer.floatChannelData?[0], buffer.frameLength >= 5600 else { throw RecordingError.empty }
-        let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
-        // The shared offline engine performs the same conservative silence check for both
-        // keyboard and app. Do not reject quiet recordings using a stricter second threshold.
-        return samples
+        status = VoiceTransfer.send(transcript) ? "Sent. Return to the text field and tap Paste." : "Could not send. Check transcript."
     }
 }
 
-/// Visible app model status. The same engine class and signed .appex assets are reused;
-/// the view itself never requests microphone access.
-private struct AppVoiceModelSurface: UIViewRepresentable {
-    let recorder: VoiceRecorder
-    final class Coordinator {
-        weak var recorder: VoiceRecorder?
-        init(_ recorder: VoiceRecorder) { self.recorder = recorder }
-    }
-    func makeCoordinator() -> Coordinator { Coordinator(recorder) }
+private struct SarvamAppSurface: UIViewRepresentable {
+    let model: SarvamAppVoiceModel
     func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.clipsToBounds = true
-        recorder.attachSurface(view)
-        return view
+        let view = UIView(); view.clipsToBounds = true; model.container = view; return view
     }
-    func updateUIView(_ uiView: UIView, context: Context) { recorder.attachSurface(uiView) }
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        coordinator.recorder?.detachSurface(uiView)
-    }
+    func updateUIView(_ uiView: UIView, context: Context) { model.container = uiView }
 }
 
 struct VoiceDictationView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var model = VoiceRecorder()
-    @State private var showSarvam = false
-
+    @StateObject private var model = SarvamAppVoiceModel()
+    @State private var draft = ""
+    let scrubFloating: (String) -> Bool
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Button { showSarvam = true } label: { Label("Sarvam cloud voice", systemImage: "waveform").frame(maxWidth: .infinity) }
-                        .buttonStyle(.borderedProminent).disabled(model.busy || !model.permissionGranted)
-                    Label("Auto language · Offline", systemImage: "waveform")
-                        .font(.headline)
-                    Text("English · Hinglish · Gujlish")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    if !model.permissionGranted {
-                        Button {
-                            if model.permissionDenied {
-                                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                            } else { model.enableMicrophone() }
-                        } label: {
-                            Label(model.permissionDenied ? "Open microphone settings" : "Enable microphone", systemImage: "mic.badge.plus")
-                                .frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 14) {
+                    if model.editingKey {
+                        Text(SarvamKeyStore.consent).font(.footnote)
+                        Text("On free signing, keyboard storage may be separate. Paste your key in its one-time setup too. Keep floating capture off during setup.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        SecureField("Sarvam API key", text: $draft)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder)
+                        Button("Paste API key") {
+                            if let value = UIPasteboard.general.string, SarvamKeyStore.valid(value) { draft = value }
+                            else { model.status = "Clipboard does not contain a valid API key." }
+                        }.disabled(model.savingKey)
+                        Button("Save private key") {
+                            model.save(draft, scrubFloating: scrubFloating); draft = ""
+                        }.buttonStyle(.borderedProminent).disabled(model.savingKey)
+                    } else {
+                        Text("Sarvam · English, Hinglish, Gujlish").font(.headline)
+                        HStack(spacing: 14) {
+                            Button { model.cancel() } label: {
+                                Image(systemName: "xmark").frame(maxWidth: .infinity).padding(8)
+                            }.buttonStyle(.bordered).accessibilityLabel("Cancel voice")
+                            Button {
+                                if model.state == .recording { model.stop() } else { model.start() }
+                            } label: {
+                                Image(systemName: model.state == .recording ? "checkmark" : "mic.fill")
+                                    .frame(maxWidth: .infinity).padding(8)
+                            }.buttonStyle(.borderedProminent)
+                                .disabled(model.state == .starting || model.state == .processing)
+                                .accessibilityLabel(model.state == .recording ? "Confirm voice" : "Record")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.requestingPermission)
-                        Text("One-time setup for the keyboard. No recording starts when you enable access.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 12) {
-                        Button {
-                            if model.recording { model.stop() } else { model.start() }
-                        } label: {
-                            Label(model.recording ? "Stop" : "Record", systemImage: model.recording ? "stop.fill" : "mic.fill")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(model.recording ? .red : .accentColor)
-                        .disabled(model.processing || model.requestingPermission || !model.hasModel || !model.permissionGranted)
-                        if model.busy {
-                            Button("Cancel") { model.cancel() }
-                                .buttonStyle(.bordered)
+                        if model.status == SarvamVoiceError.quota.localizedDescription {
+                            Button("Change key") { model.editingKey = true }
                         }
                     }
-                    HStack(spacing: 8) {
-                        if model.processing || model.requestingPermission { ProgressView().controlSize(.small) }
-                        Text(model.hasModel ? model.status : "Offline voice assets missing. Reinstall the full IPA.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    // Keep this container attached so prewarming can begin as soon as
-                    // recording actually starts. It has no content or capture when idle.
-                    AppVoiceModelSurface(recorder: model)
-                        .frame(height: model.recording || model.processing ? 32 : 0)
+                    if model.state == .starting || model.state == .processing { ProgressView().controlSize(.small) }
+                    if !model.status.isEmpty { Text(model.status).font(.footnote) }
+                    SarvamAppSurface(model: model).frame(height: model.busy ? 52 : 0)
                     if !model.transcript.isEmpty {
-                        Text("Transcript").font(.headline)
-                        TextEditor(text: $model.transcript)
-                            .frame(minHeight: 125)
-                            .padding(6)
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.25)))
-                            .disabled(model.busy)
-                        Button {
-                            model.send()
-                        } label: {
-                            Label("Send to keyboard", systemImage: "keyboard")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.busy || model.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Text("Review before sending. Sending replaces the clipboard with a local, expiring transfer.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        TextEditor(text: $model.transcript).frame(minHeight: 100)
+                        Button("Send to keyboard") { model.send() }.buttonStyle(.bordered).disabled(model.busy)
                     }
-                }
-                .padding(20)
+                }.padding()
             }
             .navigationTitle("Voice")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { model.cancel(); dismiss() } } }
         }
-        .sheet(isPresented: $showSarvam) { SarvamAppVoiceView() }
-        .onAppear { model.refreshPermission() }
-        .onChange(of: scenePhase) { phase in
-            if phase == .background { model.cancel() }
-            if phase == .active { model.refreshPermission() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notice in
-            let raw = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            if raw == AVAudioSession.InterruptionType.began.rawValue { model.cancel() }
-        }
-        .onDisappear { model.cancel() }
+        .onChange(of: scenePhase) { phase in if phase == .background { draft = ""; model.cancel() } }
+        .onDisappear { draft = ""; model.cancel() }
     }
 }

@@ -16,13 +16,19 @@ struct WordSuggestion: Equatable {
               (selection ?? "").isEmpty,
               String(before.suffix(64)) == beforeSnapshot,
               String((after ?? "").prefix(32)) == afterSnapshot,
-              WordSuggestionEngine.activePrefix(before: before, after: after) == prefix,
               !suffix.isEmpty else { return nil }
+        if prefix.isEmpty {
+            // A prediction inserts a whole word only into the still-matching
+            // word-boundary context. Never replace existing host text.
+            guard WordSuggestionEngine.nextWordKey(before: before, after: after) != nil else { return nil }
+        } else {
+            guard WordSuggestionEngine.activePrefix(before: before, after: after) == prefix else { return nil }
+        }
         return suffix + ((after ?? "").isEmpty ? " " : "")
     }
 }
 
-/// Pure Swift offline prefix autocomplete. No network, no context persistence,
+/// Pure Swift on-device autocomplete and tap-to-insert next-word defaults. No network, no context persistence,
 /// no auto-replacement. The dictionary is an original curated vocabulary:
 /// frequently used English, Roman Hindi, Roman Gujarati and everyday tech terms.
 final class WordSuggestionEngine {
@@ -60,9 +66,96 @@ final class WordSuggestionEngine {
         return (65...90).contains(c.value) || (97...122).contains(c.value)
     }
 
+    // No user text is persisted or sent anywhere by this engine. The following
+    // table is a small, hand-curated deterministic list of everyday continuations.
+    private static let nextWords: [String: [String]] = [
+        "": ["I", "The", "You"],
+        "hello": ["there", "how", "everyone"], "hi": ["there", "how", "everyone"],
+        "hey": ["there", "how", "what"], "i": ["am", "think", "have"],
+        "you": ["are", "can", "know"], "we": ["can", "are", "have"],
+        "they": ["are", "have", "can"], "he": ["is", "has", "was"],
+        "she": ["is", "has", "was"], "it": ["is", "was", "would"],
+        "this": ["is", "was", "will"], "that": ["is", "was", "would"],
+        "the": ["same", "best", "next"], "a": ["good", "new", "little"],
+        "how": ["are", "is", "much"], "what": ["is", "are", "do"],
+        "when": ["will", "can", "are"], "where": ["are", "is", "can"],
+        "why": ["is", "are", "not"], "can": ["you", "I", "we"],
+        "could": ["you", "I", "we"], "please": ["send", "let", "check"],
+        "thank": ["you", "everyone", "God"], "thanks": ["for", "again", "bro"],
+        "good": ["morning", "night", "luck"], "see": ["you", "the", "if"],
+        "let": ["me", "us", "you"], "want": ["to", "the", "a"],
+        "need": ["to", "a", "the"], "have": ["a", "you", "to"],
+        "am": ["going", "not", "looking"], "is": ["the", "a", "not"],
+        "are": ["you", "we", "they"], "will": ["be", "get", "do"],
+        "going": ["to", "for", "out"], "to": ["the", "be", "get"],
+        "for": ["the", "a", "you"], "and": ["I", "the", "you"],
+        "in": ["the", "a", "my"], "on": ["the", "my", "a"],
+        "my": ["phone", "work", "friend"], "your": ["time", "help", "phone"],
+        "send": ["me", "the", "it"], "about": ["the", "it", "this"],
+        "looking": ["for", "at", "forward"], "just": ["want", "need", "got"],
+        "right": ["now", "here", "there"], "see you": ["soon", "tomorrow", "later"],
+        "thank you": ["for", "so", "again"], "how are": ["you", "things", "they"],
+        "i am": ["going", "not", "looking"], "i want": ["to", "the", "a"],
+        // Roman Hindi and Gujarati defaults without any manual language switch.
+        "mai": ["hoon", "kar", "to"], "main": ["hoon", "kar", "to"],
+        "mujhe": ["ye", "bhi", "bas"], "aap": ["kaise", "kya", "bhi"],
+        "tum": ["kaise", "kya", "bhi"], "kaise": ["ho", "hai", "hain"],
+        "kya": ["hai", "kar", "hua"], "hai": ["na", "to", "kya"],
+        "nahi": ["hai", "to", "kar"], "kar": ["raha", "do", "lo"],
+        "kal": ["milte", "ko", "se"], "acha": ["hai", "theek", "to"],
+        "kem": ["cho", "chho", "nahi"], "tame": ["kem", "shu", "kya"],
+        "hu": ["chhu", "pan", "aaje"], "mane": ["khabar", "pan", "gamyu"],
+        "shu": ["thayu", "karvu", "chhe"], "chhe": ["ne", "pan", "ke"],
+        "chho": ["ne", "tame", "pan"], "majama": ["tame", "chhu", "pan"],
+        "aaje": ["shu", "hu", "tame"], "kale": ["maliye", "aavjo", "tame"],
+        "pachi": ["shu", "maliye", "kahish"], "saru": ["chhe", "to", "ne"],
+        "kem cho": ["majama", "tame", "saru"], "tame kem": ["cho", "chho", "nahi"]
+    ]
+    private static let sensitiveWords: Set<String> = [
+        "password", "passcode", "passwd", "otp", "pin", "secret", "credential",
+        "credentials", "token", "apikey", "api-key", "api_token", "bearer", "authorization",
+        "recovery", "seed", "private-key"
+    ]
+
+    private static func containsSensitiveCue(_ tokens: [String]) -> Bool {
+        let last = tokens.suffix(3).map { $0.lowercased().trimmingCharacters(in: .punctuationCharacters) }
+        return last.contains(where: { sensitiveWords.contains($0) }) ||
+            zip(last, last.dropFirst()).contains { $0.0 == "api" && $0.1 == "key" }
+    }
+
+    /// Only show whole-word suggestions at a genuine end-of-document word boundary.
+    /// Unavailable, selected, email/URL, numeric, credential and interior contexts
+    /// are deliberately excluded. No automatic insertion or context recording.
+    fileprivate static func nextWordKey(before: String, after: String?) -> String? {
+        guard (after ?? "").isEmpty else { return nil }
+        if before.isEmpty { return "" }
+        guard before.last?.isWhitespace == true else { return nil }
+        let tokens = String(before.suffix(64)).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !containsSensitiveCue(tokens) else { return nil }
+        guard let last = tokens.last else { return "" }
+        // Dot/!/question mark after a Roman word begins another sentence.
+        // Do not treat a dotted host, email, URL or numeric string as prose.
+        let terminalPunctuation: Set<Character> = [".", "!", "?"]
+        let bare = String(last.dropLast(last.last.map { terminalPunctuation.contains($0) } == true ? 1 : 0))
+        guard (1...24).contains(bare.count), bare.first.map(isRomanLetter) == true,
+              bare.last.map(isRomanLetter) == true,
+              bare.allSatisfy({ isRomanLetter($0) || $0 == "'" }) else { return nil }
+        if last.last.map({ terminalPunctuation.contains($0) }) == true || before.last?.isNewline == true {
+            return ""
+        }
+        let pair = tokens.suffix(2).joined(separator: " ").lowercased()
+        if nextWords[pair] != nil { return pair }
+        return bare.lowercased()
+    }
+
+    private static func defaultNextWords(key: String) -> [String] {
+        return nextWords[key] ?? ["and", "to", "the"]
+    }
+
     /// Only ordinary Roman word suffixes, never email addresses, URLs, digits or
     /// words with a cursor inside them. Unavailable before-context means no suggestion.
     fileprivate static func activePrefix(before: String, after: String?) -> String? {
+        if containsSensitiveCue(String(before.suffix(64)).split(whereSeparator: { $0.isWhitespace }).map(String.init)) { return nil }
         if let next = after?.first, next.isLetter || next.isNumber ||
             ["'", "’", "_", "-", "@", "/", "\\"].contains(next) { return nil }
         let token = String(before.suffix(64).reversed().prefix(while: { !$0.isWhitespace }).reversed())
@@ -76,8 +169,15 @@ final class WordSuggestionEngine {
     }
 
     func suggestions(before: String?, after: String?, selection: String?, limit: Int = 3) -> [WordSuggestion] {
-        guard let before = before, (selection ?? "").isEmpty, limit > 0,
-              let prefix = Self.activePrefix(before: before, after: after) else { return [] }
+        guard let before = before, (selection ?? "").isEmpty, limit > 0 else { return [] }
+        guard let prefix = Self.activePrefix(before: before, after: after) else {
+            guard let key = Self.nextWordKey(before: before, after: after) else { return [] }
+            return Self.defaultNextWords(key: key).prefix(min(limit, 3)).map { word in
+                WordSuggestion(title: word, prefix: "", suffix: word,
+                               beforeSnapshot: String(before.suffix(64)),
+                               afterSnapshot: String((after ?? "").prefix(32)))
+            }
+        }
         let query = prefix.lowercased()
         // All matching words form a contiguous interval of this sorted ASCII index.
         // Binary search avoids scanning the dictionary after every keystroke.
