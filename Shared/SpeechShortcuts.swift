@@ -71,6 +71,7 @@ enum SpeechShortcutStore {
     struct State: Codable {
         var shortcuts = [SpeechShortcut]()
         var importedIDs = [UUID]()
+        var lastImportedAt: Date?
     }
     enum LoadError: Error { case invalidFile }
     private static var sharedDirectory: URL? {
@@ -102,13 +103,14 @@ enum SpeechShortcutStore {
             return true
         } catch { return false }
     }
-    static func importSnapshot(_ items: [SpeechShortcut], id: UUID) -> Bool {
+    static func importSnapshot(_ items: [SpeechShortcut], id: UUID, createdAt: Date) -> Bool {
         guard let url = fileURL, let items = SpeechShortcutRules.validate(items) else { return false }
         do {
             var state = try read(url)
-            guard !state.importedIDs.contains(id) else { return false }
+            guard !state.importedIDs.contains(id), state.lastImportedAt.map({ createdAt > $0 }) ?? true else { return false }
             state.shortcuts = items
             state.importedIDs = Array((state.importedIDs + [id]).suffix(128))
+            state.lastImportedAt = createdAt
             try write(state, to: url)
             return true
         } catch { return false }
