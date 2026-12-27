@@ -13,7 +13,7 @@ import Foundation
         let gu = SpeechShortcut(trigger: "મારું નામ", value: "Dhairya")
         let hi = SpeechShortcut(trigger: "मेरा नाम", value: "name")
         let entries = [email, work, literal, gu, hi]
-        func expand(_ text: String) -> String { SpeechShortcutRules.expand(text, shortcuts: entries) }
+        func expand(_ text: String) -> String? { SpeechShortcutRules.expand(text, shortcuts: entries) }
         try check(expand("Email, EMAIL! (email).") == "person@example.invalid, person@example.invalid! (person@example.invalid).", "case punctuation")
         try check(expand("my work email; email.") == "my   work@example.invalid\n; person@example.invalid.", "longest and exact whitespace")
         try check(expand("work  email") == work.value, "space flexibility")
@@ -27,6 +27,8 @@ import Foundation
         try check(expand("મારું નામ, मेरा नाम!") == "Dhairya, name!", "mixed language")
         try check(expand("😀 email 😀") == "😀 person@example.invalid 😀", "unicode ranges")
         try check(expand("") == "", "empty text")
+        let huge = SpeechShortcut(trigger: "x", value: String(repeating: "z", count: 2048))
+        try check(SpeechShortcutRules.expand(String(repeating: "x ", count: 100), shortcuts: [huge]) == nil, "bounded expansion fails without truncation")
         try check(SpeechShortcutRules.expand("email", shortcuts: []) == "email", "empty dictionary")
         try check(SpeechShortcutRules.validate([email, SpeechShortcut(trigger: " EMAIL ", value: "different")]) == nil, "duplicate case")
         try check(SpeechShortcutRules.validate([SpeechShortcut(trigger: "literal email", value: "x")]) == nil, "reserved escape")
