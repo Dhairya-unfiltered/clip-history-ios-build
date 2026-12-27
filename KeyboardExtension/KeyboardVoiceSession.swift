@@ -202,7 +202,9 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         let renderable = !roman.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let text = renderable ? roman : outcome.text
         let native = VoiceText.hasNativeScript(text)
-        deliver(VoiceRecognitionResult(text: text,
+        guard let shortcuts = SpeechShortcutStore.load() else { fail("Could not read speech shortcuts. Nothing inserted."); return }
+        let expanded = SpeechShortcutRules.expand(text, shortcuts: shortcuts)
+        deliver(VoiceRecognitionResult(text: expanded,
             requiresReview: outcome.requiresReview || native || !renderable,
             reviewReason: outcome.reason ?? (native || !renderable ? "Recovered text needs review." : nil)))
     }
