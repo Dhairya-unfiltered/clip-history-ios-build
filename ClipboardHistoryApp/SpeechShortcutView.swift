@@ -13,7 +13,7 @@ struct SpeechShortcutView: View {
         NavigationStack {
             List {
                 Section {
-                    Text("Say a trigger to insert its full value. For example, say “email” to type your address. Say “literal email” to keep the word email.")
+                    Text("Say “email” to insert your saved address. Say “literal email” to keep the word email.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Shortcuts") {
@@ -36,18 +36,16 @@ struct SpeechShortcutView: View {
                     }.disabled(unreadable || shortcuts.count >= SpeechShortcutRules.maximumEntries)
                 }
                 Section {
-                    Button("Save shortcuts") { _ = save() }
-                        .disabled(unreadable)
                     if !SpeechShortcutStore.shared {
                         Button("Send shortcuts to keyboard") {
                             guard save() else { return }
                             if SpeechShortcutSync.send(shortcuts) {
-                                status = "Encrypted transfer prepared for 5 minutes. Open ClipHistory keyboard, hold the suggestions strip, and tap Import speech shortcuts."
+                                status = "Ready for 5 minutes. Hold the keyboard suggestion strip, then tap Import speech shortcuts."
                             } else {
                                 status = "Transfer unavailable. Set the same Sarvam key in the app and keyboard. Your app shortcuts are saved; ordinary clipboard is unchanged."
                             }
                         }.disabled(unreadable)
-                        Text("Free signing may separate app and keyboard storage. The private transfer uses the same Sarvam key in both and never changes the ordinary clipboard. Keyboard import confirms whether your signing supports it.")
+                        Text("Free signing may separate storage. Use the same Sarvam key in both. This transfer leaves your clipboard unchanged.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         Text("Shortcuts are shared directly with your keyboard.").font(.caption).foregroundStyle(.secondary)
