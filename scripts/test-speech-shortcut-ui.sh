@@ -22,7 +22,7 @@ s=s.replace(needle,'''        }.padding().onAppear {
 }
 \x27\x27\x27''',1)
 # Fixture signing uses two distinct private access groups and same test Team ID.
-marker="p.write_text(src)\\nPY"
+marker="p.write_text(src)\nPY"
 assert marker in s
 s=s.replace(marker,"# Simulator-only ad hoc entitlements: distinct private Keychain access groups.\n# A build with signing disabled has no app identifier and cannot exercise Keychain.\nimport plistlib\nfor path, bundle in [\n    (\"build/keyboard-ui/QAApp.entitlements\", \"local.clipboardhistory.app\"),\n    (\"build/keyboard-ui/QAKeyboard.entitlements\", \"local.clipboardhistory.app.keyboard\"),\n]:\n    app_id = \"QA12345678.\" + bundle\n    with open(path, \"wb\") as f:\n        plistlib.dump({\"application-identifier\": app_id,\n                       \"keychain-access-groups\": [app_id]}, f)\n    line = \"        PRODUCT_BUNDLE_IDENTIFIER: \" + bundle + \"\\n\"\n    assert src.count(line) == 1\n    src = src.replace(line, line + \"        CODE_SIGN_ENTITLEMENTS: \" + path + \"\\n\", 1)\n"+marker,1)
 s=s.replace("CODE_SIGNING_ALLOWED=NO test","CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- test")
