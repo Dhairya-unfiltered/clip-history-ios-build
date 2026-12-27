@@ -34,6 +34,7 @@ struct ContentView: View {
     @State private var confirmClear = false
     @State private var batchPage = 0
     @State private var showVoice = false
+    @State private var showSpeechShortcuts = false
     @State private var micPermission = ClipMicAccess.current
 
     var body: some View {
@@ -83,6 +84,9 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    Button { showSpeechShortcuts = true } label: {
+                        toolRow("Speech shortcuts", detail: "Say a phrase to insert your saved text", icon: "text.badge.plus")
+                    }.buttonStyle(.plain)
                     Button { showEmojiShortcuts = true } label: {
                         toolRow("Emoji shortcuts", detail: "Customize emoji search", icon: "face.smiling")
                     }
@@ -97,6 +101,7 @@ struct ContentView: View {
                         .accessibilityLabel("Settings")
                 }
             }
+            .sheet(isPresented: $showSpeechShortcuts) { SpeechShortcutView(monitor: monitor) }
             .sheet(isPresented: $showEmojiShortcuts) {
                 EmojiShortcutView(sharedHistory: monitor.sharedHistory, transfer: monitor.exportToKeyboard)
             }

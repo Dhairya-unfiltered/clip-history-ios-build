@@ -37,6 +37,17 @@ import CryptoKit
         require(!LocalClipSyncWire.validBatch([HistoryItem(id: UUID(), text: token, capturedAt: .init())]), "Pairing credential excluded from batch")
         require(!LocalClipSyncWire.validBatch([clips[0], clips[0]]), "Duplicate identities rejected")
         require(!LocalClipSyncWire.validBatch([HistoryItem(id: UUID(), text: "preview", capturedAt: .init(), previewOnly: true)]), "Preview-only clip rejected")
+        let snapshot = SpeechShortcutSnapshot(id: UUID(), createdAt: Date(), shortcuts: [SpeechShortcut(trigger: "email", value: "test@example.invalid")])
+        let offered = try LocalClipSyncWire.shortcutOffer(snapshot, seen: nil)
+        let box = try LocalClipSyncWire.seal(offered, key: key, role: .shortcutBatch)
+        require((try? LocalClipSyncWire.open(box, key: key, role: .batch)) == nil, "Shortcuts cannot masquerade as clips")
+        require((try? LocalClipSyncWire.open(box, key: wrongKey, role: .shortcutBatch)) == nil, "Shortcut confidentiality")
+        let decoded = try JSONDecoder().decode(LocalClipSyncWire.ShortcutOffer.self, from: offered)
+        require(decoded.snapshot == snapshot, "Shortcut snapshot exact")
+        let empty = try LocalClipSyncWire.shortcutOffer(snapshot, seen: snapshot.id)
+        let decodedEmpty = try JSONDecoder().decode(LocalClipSyncWire.ShortcutOffer.self, from: empty)
+        require(decodedEmpty.snapshot == nil, "Known revision skipped")
+        require(LocalClipSyncWire.shortcutDigest(empty) != LocalClipSyncWire.shortcutDigest(offered), "ACK bound to exact snapshot")
         print("Local clip wire checks passed.")
     }
 }

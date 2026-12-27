@@ -22,6 +22,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
     private var waitingForAutoSyncCapacity = false
     @Published private(set) var localSyncConfigured = LocalClipSyncKeyStore.load() != nil
     @Published private(set) var localSyncNotice: String?
+    @Published private(set) var confirmedShortcutRevision: UUID?
     private let localSyncServer = LocalClipSyncServer()
     private var runningLocalKey: Data?
     private var localSyncGeneration = UUID()
@@ -359,6 +360,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
     func disableLocalSync() {
         guard !sharedHistory, LocalClipSyncKeyStore.remove() else { return }
         localSyncConfigured = false
+        confirmedShortcutRevision = nil
         localSyncNotice = "Auto sync disabled. Pending clips are kept."
         waitingForAutoSyncCapacity = false
         stopLocalSyncServer()
@@ -408,6 +410,13 @@ final class CaptureMonitor: NSObject, ObservableObject {
                 self.localSyncNotice = "Keyboard received clips. Pending confirmation kept for safe retry."
                 return false
             }
+        }, shortcuts: { [weak self] in
+            guard let self, self.localSyncGeneration == generation, self.localSyncAvailableNow() else { return nil }
+            return SpeechShortcutStore.snapshot()
+        }, shortcutAcknowledged: { [weak self] revision in
+            guard let self, self.localSyncGeneration == generation, self.localSyncAvailableNow(),
+                  SpeechShortcutStore.snapshot()?.id == revision else { return }
+            if self.confirmedShortcutRevision != revision { self.confirmedShortcutRevision = revision }
         }, unavailable: { [weak self] in
             guard let self, self.localSyncGeneration == generation else { return }
             // Keep key and pending data but do not retry/bind every timer tick.
