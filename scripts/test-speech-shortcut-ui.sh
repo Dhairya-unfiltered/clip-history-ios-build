@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Disposable simulator checkout only. No production code edits or provider calls.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 - <<'PY'
+from pathlib import Path
+p=Path("ClipboardHistoryApp/ClipboardHistoryApp.swift")
+p.write_text("import UIKit\n"+p.read_text())
+p=Path("scripts/test-keyboard-ui.sh")
+s=p.read_text()
+needle="        }.padding()\n    }\n}\n'''"
+assert needle in s
+s=s.replace(needle,'''        }.padding().onAppear {
+            let key = "synthetic-shortcut-fixture-not-real"
+            precondition(SarvamKeyStore.save(key))
+            UIPasteboard.general.string = "fixture-sentinel-clipboard"
+            let count = UIPasteboard.general.changeCount
+            precondition(SpeechShortcutSync.send([SpeechShortcut(trigger: "email", value: "fixture@example.invalid")]))
+            precondition(UIPasteboard.general.changeCount == count)
+        }
+    }
+}
+\x27\x27\x27''',1)
+p.write_text(s)
+p=Path("KeyboardExtension/KeyboardViewController.swift")
+s=p.read_text()
+marker="        super.viewDidLoad()"
+assert marker in s
+s=s.replace(marker,marker+'\n        precondition(SarvamKeyStore.save("synthetic-shortcut-fixture-not-real"))',1)
+needle='if SpeechShortcutSync.receive() { self?.showFailure("Speech shortcuts imported.") }'
+assert needle in s
+s=s.replace(needle,'''if SpeechShortcutSync.receive() {
+                    precondition(SpeechShortcutRules.expand("use email", shortcuts: SpeechShortcutStore.load() ?? []) == "use fixture@example.invalid")
+                    precondition(UIPasteboard.general.string == "fixture-sentinel-clipboard")
+                    self?.showFailure("Speech shortcuts imported.")
+                }''',1)
+p.write_text(s)
+p=Path("Tests/KeyboardStartupUITests.swift")
+s=p.read_text()
+needle='        screenshot("Custom keyboard initial")'
+assert needle in s
+s=s.replace(needle,needle+'''
+        // The containing app wrote a private named board. This is a distinct
+        // extension process; no shared app-group entitlements in unsigned test.
+        guard let toolbar = rect("Paste") else { XCTFail("Paste toolbar missing"); return }
+        point(app,0.50,toolbar.midY+36/app.frame.height).press(forDuration:0.8)
+        let importItem = button(app,"Import speech shortcuts")
+        XCTAssertTrue(importItem.waitForExistence(timeout:5) || rect("Import speech shortcuts") != nil,"Speech shortcut import settings unavailable")
+        tapKey(app,"Import speech shortcuts"){ self.rect("Import speech shortcuts").map { self.point(app,$0.midX,$0.midY) } }
+        let imported = app.staticTexts["Speech shortcuts imported."]
+        XCTAssertTrue(imported.waitForExistence(timeout:4) || rect("Speech shortcuts imported") != nil,"Separate app/keyboard named board did not transfer")
+        print("CLIPHISTORY_SHORTCUT_SYNC_PASS private named board across actual extension; ordinary clipboard preserved")
+        tapKey(app,"ABC"){ self.rect("ABC").map { self.point(app,$0.midX,$0.midY) } }
+''',1)
+p.write_text(s)
+PY
+bash scripts/test-keyboard-ui.sh
