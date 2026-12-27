@@ -51,10 +51,11 @@ enum SpeechShortcutSync {
         return board.data(forPasteboardType: type) == data
     }
     /// Explicit user import only. Never reads/writes the system general clipboard.
+    static func cancelPending() { UIPasteboard.remove(withName: name) }
     static func receive() -> Bool {
-        guard let secret = SarvamKeyStore.load(), let board = UIPasteboard(name: name, create: false),
-              let data = board.data(forPasteboardType: type) else { return false }
+        guard let secret = SarvamKeyStore.load(), let board = UIPasteboard(name: name, create: false) else { return false }
         let change = board.changeCount
+        guard let data = board.data(forPasteboardType: type), board.changeCount == change else { return false }
         guard let snapshot = SpeechShortcutCipher.open(data, secret: secret),
               board.changeCount == change,
               SpeechShortcutStore.importSnapshot(snapshot.shortcuts, id: snapshot.id, createdAt: snapshot.createdAt) else { return false }
