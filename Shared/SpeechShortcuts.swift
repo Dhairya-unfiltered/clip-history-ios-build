@@ -54,8 +54,12 @@ enum SpeechShortcutRules {
         let pattern = #"(?<![\p{L}\p{M}\p{N}_])(?:(literal\s+)?("# + alternatives + #"))(?![\p{L}\p{M}\p{N}_])"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return original }
         let source = original as NSString
+        // Do not expand a token inside an already-rendered URL/email/domain.
+        let protectedPattern = #"(?i)(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>\"']+|[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.[\p{L}]{2,}|(?:[a-z0-9-]+\.)+[a-z]{2,}"#
+        let protectedRanges = (try? NSRegularExpression(pattern: protectedPattern))?.matches(in: original, range: NSRange(location: 0, length: source.length)).map(\.range) ?? []
         var output = "", offset = 0
         for match in regex.matches(in: original, range: NSRange(location: 0, length: source.length)) {
+            guard !protectedRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else { continue }
             let recognized = source.substring(with: match.range(at: 2))
             guard let replacement = lookup[key(recognized)] else { continue }
             output += source.substring(with: NSRange(location: offset, length: match.range.location-offset))
