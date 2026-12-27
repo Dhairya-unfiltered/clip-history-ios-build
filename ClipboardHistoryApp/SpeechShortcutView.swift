@@ -4,6 +4,9 @@ struct SpeechShortcutView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var shortcuts = SpeechShortcutStore.load() ?? []
     @State private var status = ""
+    @State private var saved = SpeechShortcutStore.load() ?? []
+    @State private var reveal = false
+    @State private var discard = false
     @State private var unreadable = SpeechShortcutStore.load() == nil
 
     var body: some View {
@@ -14,6 +17,7 @@ struct SpeechShortcutView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Shortcuts") {
+                    Toggle("Show saved values", isOn: $reveal)
                     ForEach($shortcuts) { $shortcut in
                         VStack(alignment: .leading, spacing: 8) {
                             TextField("Say (e.g. email)", text: $shortcut.trigger)
@@ -22,6 +26,9 @@ struct SpeechShortcutView: View {
                             SecureField("Insert exact text", text: $shortcut.value)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
+                            if reveal && !shortcut.value.isEmpty {
+                                Text(shortcut.value).font(.caption).foregroundStyle(.secondary)
+                            }
                         }.padding(.vertical, 4)
                     }.onDelete { shortcuts.remove(atOffsets: $0) }
                     Button { shortcuts.append(SpeechShortcut(trigger: "", value: "")) } label: {
@@ -45,14 +52,21 @@ struct SpeechShortcutView: View {
                     } else {
                         Text("Shortcuts are shared directly with your keyboard.").font(.caption).foregroundStyle(.secondary)
                     }
+                    if shortcuts != saved {
+                        Button("Discard unsaved changes", role: .destructive) { discard = true }
+                    }
                     if unreadable { Text("Stored shortcuts could not be read. Original data is kept.").foregroundStyle(.secondary) }
                     if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
                 }
             }
             .navigationTitle("Speech shortcuts")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-        }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { if shortcuts == saved || save() { dismiss() } } } }
+            .confirmationDialog("Discard changes?", isPresented: $discard) {
+                Button("Discard", role: .destructive) { shortcuts = saved; dismiss() }
+                Button("Keep editing", role: .cancel) {}
+            }
+        }.interactiveDismissDisabled(shortcuts != saved)
     }
 
     @discardableResult private func save() -> Bool {
@@ -61,8 +75,10 @@ struct SpeechShortcutView: View {
             return false
         }
         guard SpeechShortcutStore.save(validated) else { status = "Could not save shortcuts. Previous data retained."; return false }
+        if validated != saved && !SpeechShortcutStore.shared { SpeechShortcutSync.cancelPending() }
         shortcuts = validated
-        status = "Saved on this device."
+        saved = validated
+        status = SpeechShortcutStore.shared ? "Saved on this device." : "Saved in the app. Send shortcuts to update the keyboard."
         return true
     }
 }
