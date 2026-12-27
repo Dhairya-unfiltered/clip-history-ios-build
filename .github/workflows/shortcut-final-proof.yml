@@ -1,0 +1,26 @@
+name: Exact release signed keyboard shortcut proof
+on:
+  push:
+    branches: [shortcut-final-signed-proof]
+permissions:
+  contents: read
+concurrency:
+  group: shortcut-final-signed-proof
+  cancel-in-progress: true
+jobs:
+  actual-keyboard:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash scripts/test-shortcut-local-sync-ui.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shortcut-sync-evidence
+          path: |
+            build/keyboard-ui/KeyboardStartup.xcresult
+            build/keyboard-ui/*.log
+            build/keyboard-ui/*.png
+          if-no-files-found: warn
