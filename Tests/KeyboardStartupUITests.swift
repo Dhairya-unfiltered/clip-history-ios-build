@@ -125,6 +125,13 @@ import UIKit
     private func selectKeyboard(_ app: XCUIApplication) {
         if alive(app,stage:"already-selected",timeout:1) { return }
         let globe = app.buttons.matching(NSPredicate(format:"label CONTAINS[c] 'Next keyboard' OR label CONTAINS[c] 'Switch keyboard'")).firstMatch
+        // iOS AX reports the next keyboard in the globe value. Tapping it is
+        // much more stable than a long-press chooser on hosted simulators.
+        for _ in 0..<3 {
+            guard globe.waitForExistence(timeout:2) else { break }
+            globe.tap()
+            if alive(app,stage:"cycle-select",timeout:2) { return }
+        }
         if globe.waitForExistence(timeout:3) { globe.press(forDuration:1) }
         else { point(app,0.075,0.955).press(forDuration:1) }
         let option = app.staticTexts.matching(keyboardNamePredicate).firstMatch
@@ -213,18 +220,22 @@ import UIKit
     }
 
     private func verifyLocalSyncThroughInstalledKeyboard(_ app: XCUIApplication) {
-        app.terminate()
-        app.launchArguments = ["--local-sync-ui-smoke"]
-        app.launch()
+        app.activate()
         let pair = app.buttons["qa-sync-pair"]
         let copies = app.buttons["qa-sync-copies"]
         let status = app.staticTexts["qa-sync-status"]
         let editor = app.textFields["qa-editor"]
         XCTAssertTrue(pair.waitForExistence(timeout: 10), app.debugDescription)
-        pair.tap()
-        XCTAssertEqual(status.label, "Pairing copied")
         editor.tap()
         selectKeyboard(app)
+        XCTAssertTrue(alive(app,stage:"local-sync-baseline"))
+        typeKey(app,"q",row:0,x:0.055)
+        XCTAssertEqual((editor.value as? String ?? "").lowercased(),"q")
+        pair.tap()
+        let copied = NSPredicate(format:"label == %@", "Pairing copied")
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:copied,object:status)],timeout:8),.completed,
+                       status.label)
+        editor.tap()
         XCTAssertTrue(alive(app,stage:"local-sync-pair"))
         let autoSync = app.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] 'Auto sync'")).firstMatch
         if !autoSync.exists {
