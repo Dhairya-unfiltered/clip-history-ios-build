@@ -58,7 +58,7 @@ import AVFoundation
                     }
                 }, onResult: { [weak self] result in
                     self?.transcript = result.text
-                    self?.status = "Review before sending."
+                    self?.status = result.reviewReason ?? "Review before sending."
                 })
             }
         }

@@ -66,13 +66,8 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }, completion: { [weak self, weak stream] result in
             guard let self, let stream, self.sarvamStream === stream else { return }
             switch result {
-            case .success(let text):
-                let roman = VoiceText.romanize(text, language: .automatic)
-                guard !VoiceText.hasNativeScript(roman), !roman.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    self.fail("Sarvam transcript could not be rendered. Nothing inserted."); return
-                }
-                // A confirmed Stop can insert only at the unchanged destination.
-                self.deliver(VoiceRecognitionResult(text: roman, requiresReview: false, reviewReason: nil))
+            case .success(let outcome):
+                self.deliverOutcome(outcome)
             case .failure(let error): self.fail(error.localizedDescription)
             }
         })
@@ -176,11 +171,11 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         timer = nil
         let token = id
         webView?.evaluateJavaScript("window.clipStop('\(token.uuidString)',true)") { [weak self] _, error in
-            if error != nil, let self = self, self.id == token { self.fail("Couldn't close the microphone safely. Try again.") }
+            if error != nil, let self = self, self.id == token { self.process() }
         }
         stopTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
             guard let self = self, self.id == token, self.stopping else { return }
-            self.fail("Microphone didn't stop cleanly. Recording discarded.")
+            self.process()
         }
     }
 
@@ -192,10 +187,24 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     private func fail(_ message: String) {
+        if let recovered = sarvamStream?.recoveredText(reason: "Recording interrupted. Review recovered text; the last words may be missing.") {
+            deliverOutcome(recovered)
+            return
+        }
         dispose()
         transition(.failed(message))
         onResult = nil
         onState = nil
+    }
+
+    private func deliverOutcome(_ outcome: SarvamVoiceOutcome) {
+        let roman = VoiceText.romanize(outcome.text, language: .automatic)
+        let renderable = !roman.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let text = renderable ? roman : outcome.text
+        let native = VoiceText.hasNativeScript(text)
+        deliver(VoiceRecognitionResult(text: text,
+            requiresReview: outcome.requiresReview || native || !renderable,
+            reviewReason: outcome.reason ?? (native || !renderable ? "Recovered text needs review." : nil)))
     }
 
     private func transition(_ newValue: State) {
@@ -311,10 +320,9 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             timer?.invalidate()
             transition(.recording)
             let token = id
-            timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
-                if let self = self, self.id == token {
-                    self.fail(SarvamVoiceError.limit.localizedDescription)
-                }
+            timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(SarvamEnvelope.maxCaptureSeconds), repeats: false) { [weak self] _ in
+                guard let self, self.id == token, self.state == .recording else { return }
+                self.stop() // Graceful auto-finish, same path as tapping the checkmark.
             }
         case "pcm":
             guard state == .recording, let encoded = body["data"] as? String,
@@ -323,6 +331,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
             sarvamStream?.append(data)
         case "done":
             guard state == .recording else { return }
+            if body["data"] as? String == "limit" { sarvamStopRequested = true }
             process()
         case "unavailable":
             let reason = (body["data"] as? String ?? "UnknownError").prefix(60)
@@ -341,6 +350,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     private func process() {
+        guard state == .recording else { return }
         closeWebCapture()
         stopping = false
         guard let sarvamStream, sarvamStopRequested else { fail(SarvamVoiceError.incomplete.localizedDescription); return }
@@ -446,7 +456,7 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
           // A real audio callback, not just getUserMedia success, confirms the mic is usable.
           if(!started) {
             started=performance.now(); beat=started;
-            hardStop=setTimeout(()=>end(id,'done'),30000);
+            hardStop=setTimeout(()=>end(id,'done','limit'),\(SarvamEnvelope.maxCaptureSeconds * 1000));
             set(''); send(id,'started',null);
           }
           send(id,'pcm',btoa(String.fromCharCode.apply(null,bytes)));
@@ -461,6 +471,10 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
       beat = performance.now();
       watch = setInterval(() => {
         if(active === id && performance.now()-beat > 3500) end(id,'cancelled','heartbeat-expired');
+        if(active === id && started) {
+          const secondsLeft = Math.max(0, Math.ceil((\(SarvamEnvelope.maxCaptureSeconds * 1000) - (performance.now()-started))/1000));
+          set(secondsLeft <= 15 ? 'Finishing in ' + secondsLeft + 's' : '');
+        }
       }, 500);
       set('');
     } catch(error) {
