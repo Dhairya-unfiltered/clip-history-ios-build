@@ -9,6 +9,7 @@ struct SpeechShortcut: Codable, Equatable, Identifiable {
 enum SpeechShortcutRules {
     static let maximumEntries = 80
     static let maxBytes = 65_536
+    static let maxExpandedBytes = 65_536
 
     static func normalizedTrigger(_ text: String) -> String {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -41,7 +42,8 @@ enum SpeechShortcutRules {
     /// position. The reserved escape "literal <trigger>" removes only the
     /// escape prefix, leaving the original trigger spelling and punctuation.
     /// Replacement strings never form new matches (one nonrecursive pass).
-    static func expand(_ original: String, shortcuts: [SpeechShortcut]) -> String {
+    static func expand(_ original: String, shortcuts: [SpeechShortcut]) -> String? {
+        guard original.utf8.count <= maxExpandedBytes else { return nil }
         guard !original.isEmpty, let shortcuts = validate(shortcuts), !shortcuts.isEmpty else { return original }
         let sorted = shortcuts.sorted {
             if $0.trigger.count != $1.trigger.count { return $0.trigger.count > $1.trigger.count }
@@ -62,11 +64,16 @@ enum SpeechShortcutRules {
             guard !protectedRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else { continue }
             let recognized = source.substring(with: match.range(at: 2))
             guard let replacement = lookup[key(recognized)] else { continue }
-            output += source.substring(with: NSRange(location: offset, length: match.range.location-offset))
-            output += match.range(at: 1).location == NSNotFound ? replacement : recognized
+            let prefix = source.substring(with: NSRange(location: offset, length: match.range.location-offset))
+            let value = match.range(at: 1).location == NSNotFound ? replacement : recognized
+            guard output.utf8.count + prefix.utf8.count + value.utf8.count <= maxExpandedBytes else { return nil }
+            output += prefix
+            output += value
             offset = NSMaxRange(match.range)
         }
-        output += source.substring(from: offset)
+        let suffix = source.substring(from: offset)
+        guard output.utf8.count + suffix.utf8.count <= maxExpandedBytes else { return nil }
+        output += suffix
         return output
     }
 }
