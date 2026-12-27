@@ -3,6 +3,9 @@ on:
   push:
     branches: [speech-shortcuts-sandbox]
   workflow_dispatch:
+concurrency:
+  group: speech-shortcuts-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
