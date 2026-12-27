@@ -26,6 +26,8 @@ targets:
       - path: Shared/EmojiCatalog.swift
       - path: Shared/VoiceTransfer.swift
       - path: Shared/VoiceText.swift
+      - path: Shared/SpeechShortcuts.swift
+      - path: Shared/SpeechShortcutSync.swift
       - path: Shared/SarvamKeyStore.swift
       - path: Shared/WordDictionaryTransfer.swift
       - path: KeyboardExtension/KeyboardVoiceSession.swift
@@ -60,6 +62,8 @@ targets:
       - path: Shared/EmojiCatalog.swift
       - path: Shared/VoiceTransfer.swift
       - path: Shared/VoiceText.swift
+      - path: Shared/SpeechShortcuts.swift
+      - path: Shared/SpeechShortcutSync.swift
       - path: Shared/SarvamKeyStore.swift
       - path: Shared/WordDictionaryTransfer.swift
       - path: SharedResources/EmojiCatalog.json
