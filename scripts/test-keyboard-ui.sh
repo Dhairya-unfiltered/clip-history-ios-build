@@ -10,18 +10,96 @@ from pathlib import Path
 p=Path("ClipboardHistoryApp/ClipboardHistoryApp.swift")
 src=p.read_text()
 assert 'ContentView()' in src, "Expected app entry point not found"
-src=src.replace('ContentView()', '''if ProcessInfo.processInfo.arguments.contains("--keyboard-ui-smoke") {
+src=src.replace('ContentView()', '''if ProcessInfo.processInfo.arguments.contains("--local-sync-ui-smoke") {
+                KeyboardQALocalSyncHost()
+            } else if ProcessInfo.processInfo.arguments.contains("--keyboard-ui-smoke") {
                 KeyboardQATextHost()
             } else {
                 ContentView()
             }''',1)
 src+='''
+import UIKit
 private struct KeyboardQATextHost: View {
     @State private var text = ""
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Keyboard UI test").font(.headline)
             TextField("Type here", text: $text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(false)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("qa-editor")
+            Spacer()
+        }.padding()
+    }
+}
+
+private final class KeyboardQALocalSyncState: ObservableObject {
+    @Published var status = "Not paired"
+    private let server = LocalClipSyncServer()
+    private var pending = FloatingCaptureBatch()
+    private let saved: FloatingCaptureStore = {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("qa-sync-\\(UUID())")
+        return FloatingCaptureStore(defaults: UserDefaults(suiteName: "qa-sync-\\(UUID())")!,
+                                    fileURL: root.appendingPathComponent("pending.json"))
+    }()
+    func preparePairing() {
+        guard let key = LocalClipSyncKeyStore.random() else { status = "Pair key failed"; return }
+        guard LocalClipSyncKeyStore.save(key), LocalClipSyncKeyStore.load() == key else {
+            status = "App private Keychain unavailable"; return
+        }
+        server.start(pair: key, pending: { [weak self] in
+            Array((self?.pending.items ?? []).reversed())
+        }, acknowledge: { [weak self] clips in
+            guard let self else { return false }
+            if clips.isEmpty { return true }
+            do {
+                let next = self.pending.acknowledging(clips)
+                try self.saved.save(next)
+                self.pending = next
+                let isC = UIPasteboard.general.string == "QA-Sync-C"
+                if next.items.isEmpty {
+                    self.status = isC ? "ACK 3; clipboard C intact" : "ACK 3; clipboard changed"
+                } else { self.status = "Partial ACK" }
+                return true
+            } catch { self.status = "Outbox save failed"; return false }
+        }, unavailable: { [weak self] in self?.status = "Loopback unavailable" })
+        let token = LocalClipPairing.encode(key)
+        UIPasteboard.general.setItems([["public.utf8-plain-text": token]], options: [
+            .localOnly: true, .expirationDate: Date().addingTimeInterval(120)
+        ])
+        status = UIPasteboard.general.string == token ? "Pairing copied" : "Pairing clipboard write failed"
+    }
+    func captureABC() {
+        do {
+            var next = FloatingCaptureBatch()
+            let start = Date()
+            for (i, text) in ["QA-Sync-A", "QA-Sync-B", "QA-Sync-C"].enumerated() {
+                UIPasteboard.general.string = text
+                next = try next.capturing(text, at: start.addingTimeInterval(Double(i)))
+                try saved.save(next)
+            }
+            pending = next
+            status = "Pending 3"
+        } catch { status = "Capture save failed" }
+    }
+    deinit { server.stop() }
+}
+
+private struct KeyboardQALocalSyncHost: View {
+    @StateObject private var state = KeyboardQALocalSyncState()
+    @State private var text = ""
+    @FocusState private var focused: Bool
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(state.status).accessibilityIdentifier("qa-sync-status")
+            Button("Prepare pairing") { state.preparePairing() }.accessibilityIdentifier("qa-sync-pair")
+            Button("Copy A B C") {
+                focused = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { state.captureABC() }
+            }.accessibilityIdentifier("qa-sync-copies")
+            TextField("Type here", text: $text)
+                .focused($focused)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(false)
                 .textFieldStyle(.roundedBorder)
@@ -110,7 +188,7 @@ set +e
 xcodebuild -project ClipboardHistory.xcodeproj -scheme ClipboardHistoryStartupUITests \
   -destination "platform=iOS Simulator,id=$udid" -derivedDataPath build/keyboard-ui/DerivedData \
   -resultBundlePath build/keyboard-ui/KeyboardStartup.xcresult \
-  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test 2>&1 | tee build/keyboard-ui/xcodebuild.log
+  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:ClipboardHistoryStartupUITests/KeyboardStartupUITests/testLocalSyncThroughInstalledKeyboard test 2>&1 | tee build/keyboard-ui/xcodebuild.log
 code=${PIPESTATUS[0]}
 set -e
 if [ "$code" -ne 0 ]; then

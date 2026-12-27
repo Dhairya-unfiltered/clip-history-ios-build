@@ -24,6 +24,8 @@
 	<string>Record your voice only when you tap the microphone; audio is sent to Sarvam for cloud transcription using your API key.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>ClipHistory can connect your keyboard to its own app on this device for encrypted local clipboard sync.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

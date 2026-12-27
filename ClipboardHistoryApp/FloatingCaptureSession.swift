@@ -74,6 +74,17 @@ struct FloatingCaptureBatch: Codable, Equatable {
         return next
     }
 
+    /// Retire only the exact snapshot durably imported by the keyboard store.
+    /// A recopy reuses its UUID but changes its date and must remain queued.
+    func acknowledging(_ snapshot: [HistoryItem]) -> Self {
+        // Do not trap on malformed snapshots with duplicate IDs.
+        var matched = Set<UUID>()
+        for item in snapshot {
+            if items.contains(item) { matched.insert(item.id) }
+        }
+        return removing(matched)
+    }
+
     var isStructurallyValid: Bool {
         guard version == 1, items.count <= Self.recoveryItems else { return false }
         var ids = Set<UUID>()

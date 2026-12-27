@@ -60,7 +60,7 @@ private final class SpaceKeyButton: TouchKeyButton {
 }
 
 final class KeyboardViewController: UIInputViewController {
-    private enum Panel { case keys, history, emoji, voice, wordSettings }
+    private enum Panel { case keys, history, emoji, voice, wordSettings, localSyncSetup }
     private lazy var store = HistoryStore.shared // never open the database during controller construction
     private let toolbar = UIStackView()
     private let bodyStack = UIStackView()
@@ -76,6 +76,13 @@ final class KeyboardViewController: UIInputViewController {
     private var documentRevision = 0
     private var historyRefreshInFlight = false
     private var historyPagingInFlight = false
+    private let localSyncClient = LocalClipSyncClient()
+    private var localSyncPair: Data?
+    private var localSyncPulling = false
+    private var localSyncNext: TimeInterval = 0
+    private var localSyncPullToken = UUID()
+    private var localSyncSavingPair = false
+    private weak var localSyncSetupStatus: UILabel?
     private var historyTapInFlight = false
     private var historyTapToken = UUID()
     private let clipboardButton = UIButton(type: .system)
@@ -325,6 +332,8 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         keyboardVisible = true
+        localSyncPair = store.usesSharedContainer ? nil : LocalClipSyncKeyStore.load()
+        localSyncNext = 0
         lastKeyInteraction = ProcessInfo.processInfo.systemUptime
         lastPasteboardCount = nil
         applyAutoCapitalization()
@@ -347,6 +356,10 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         keyboardVisible = false
+        localSyncPullToken = UUID()
+        localSyncPulling = false
+        localSyncClient.stop()
+        localSyncPair = nil
         timer?.invalidate(); timer = nil
         activeSpaceButton?.cancelInput()
         stopDeleting()
@@ -412,6 +425,7 @@ final class KeyboardViewController: UIInputViewController {
     private func idleMaintenance() {
         guard maintenanceAllowed else { return }
         captureIfChanged()
+        pullLocalSyncIfNeeded()
         if panel == .history { refreshHistory() }
         updateClipboardButtons()
     }
@@ -916,8 +930,131 @@ final class KeyboardViewController: UIInputViewController {
         voiceButton.accessibilityLabel = "Voice typing"
     }
 
+    private func buildLocalSyncSetup() {
+        let title = UILabel()
+        title.text = "Automatic clipboard sync"
+        title.font = .systemFont(ofSize: 16, weight: .semibold)
+        title.textAlignment = .center
+        bodyStack.addArrangedSubview(title)
+        let note = UILabel()
+        note.text = "Copy the one-time pairing key in ClipHistory, then paste it here. Encrypted device-local sync works only while the app or PiP is running."
+        note.font = .systemFont(ofSize: 12); note.textAlignment = .center; note.numberOfLines = 4
+        note.textColor = .secondaryLabel
+        bodyStack.addArrangedSubview(note)
+        let status = UILabel()
+        status.text = "Paste the pairing key from the app."
+        status.numberOfLines = 2; status.textAlignment = .center
+        status.font = .systemFont(ofSize: 12); status.textColor = .secondaryLabel
+        status.accessibilityIdentifier = "local-sync-setup-status"
+        localSyncSetupStatus = status
+        bodyStack.addArrangedSubview(status)
+        let cfg = UIPasteControl.Configuration()
+        cfg.displayMode = .iconAndLabel
+        let pasteKey = UIPasteControl(configuration: cfg)
+        pasteKey.accessibilityLabel = "Paste pairing key"
+        pasteKey.accessibilityIdentifier = "local-sync-paste-key"
+        pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
+        pasteKey.target = self
+        bodyStack.addArrangedSubview(row([pasteKey], height: 36, equal: true))
+        if localSyncPair != nil {
+            let disable = key("Disable auto sync", special: true) { [weak self] in self?.disableLocalSync() }
+            bodyStack.addArrangedSubview(row([disable], height: 30, equal: true))
+        }
+        let close = key("Back to history", special: true) { [weak self] in self?.show(.history) }
+        bodyStack.addArrangedSubview(row([close], height: 32, equal: true))
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        guard panel == .localSyncSetup else { return }
+        guard hasFullAccess else {
+            localSyncSetupStatus?.text = "Enable Full Access first."; return
+        }
+        guard !localSyncSavingPair,
+              let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
+            localSyncSetupStatus?.text = "No text pairing key was available."; return
+        }
+        localSyncSetupStatus?.text = "Reading pairing key…"
+        provider.loadObject(ofClass: NSString.self) { [weak self] value, _ in
+            let token = value as? String
+            DispatchQueue.main.async {
+                guard let self, self.panel == .localSyncSetup, self.keyboardVisible else { return }
+                guard let token else {
+                    self.localSyncSetupStatus?.text = "Could not read the pairing key."; return
+                }
+                self.acceptLocalSyncPairing(token)
+            }
+        }
+    }
+
+    private func acceptLocalSyncPairing(_ token: String) {
+        guard panel == .localSyncSetup, hasFullAccess, !localSyncSavingPair else { return }
+        guard let pair = LocalClipPairing.decode(token) else {
+            localSyncSetupStatus?.text = "Not a valid ClipHistory pairing key."; return
+        }
+        localSyncClient.stop()
+        localSyncPullToken = UUID()
+        let setupToken = localSyncPullToken
+        localSyncPulling = false
+        localSyncSavingPair = true
+        localSyncSetupStatus?.text = "Securing pairing key…"
+        // Fail closed: do not enable a new pairing until exact old secret text
+        // was scrubbed successfully; no secret tombstone and no host-text insertion.
+        store.scrubExactSecretAsync(token) { [weak self] ok in
+            guard let self else { return }
+            self.localSyncSavingPair = false
+            guard self.localSyncPullToken == setupToken, self.keyboardVisible, self.panel == .localSyncSetup else { return }
+            guard ok else { self.localSyncSetupStatus?.text = "Could not secure pairing history. Pairing is off."; return }
+            guard LocalClipSyncKeyStore.save(pair), LocalClipSyncKeyStore.load() == pair else {
+                _ = LocalClipSyncKeyStore.remove()
+                self.localSyncSetupStatus?.text = "Private Keychain storage unavailable. Pairing is off."
+                return
+            }
+            self.localSyncPair = pair
+            self.localSyncNext = 0
+            self.show(.history)
+            self.showFailure("Automatic sync paired. Keep floating capture running to receive clips.")
+        }
+    }
+
+    private func disableLocalSync() {
+        guard LocalClipSyncKeyStore.remove() else { showFailure("Could not remove private pairing key."); return }
+        localSyncPullToken = UUID()
+        localSyncPulling = false
+        localSyncPair = nil
+        localSyncClient.stop()
+        show(.localSyncSetup)
+    }
+
+    private func pullLocalSyncIfNeeded() {
+        guard keyboardVisible, hasFullAccess, !store.usesSharedContainer,
+              !localSyncPulling, !sarvamKeyEditing, !sarvamSavingKey,
+              panel != .voice, panel != .localSyncSetup,
+              let pair = localSyncPair,
+              ProcessInfo.processInfo.systemUptime >= localSyncNext else { return }
+        localSyncPulling = true
+        let token = UUID()
+        localSyncPullToken = token
+        localSyncClient.pull(pair: pair, durableImport: { [weak self] clips, didImport in
+            guard let self, self.keyboardVisible, self.hasFullAccess,
+                  self.panel != .voice, self.panel != .localSyncSetup,
+                  self.localSyncPullToken == token else {
+                didImport(false); return
+            }
+            guard !clips.isEmpty else { didImport(true); return }
+            self.store.importHistoryAsync(clips) { [weak self] ok in
+                didImport(ok)
+                guard let self, ok, self.keyboardVisible, self.panel == .history else { return }
+                self.applyHistorySnapshot()
+            }
+        }, completed: { [weak self] ok in
+            guard let self, self.localSyncPullToken == token else { return }
+            self.localSyncPulling = false
+            self.localSyncNext = ProcessInfo.processInfo.systemUptime + (ok ? 1.2 : 4)
+        })
+    }
+
     private func captureIfChanged() {
-        guard !sarvamKeyEditing, !sarvamSavingKey else { return }
+        guard !sarvamKeyEditing, !sarvamSavingKey, panel != .localSyncSetup else { return }
         // Reading/validating the current pasteboard happens on main, but durable
         // migration/capture and page refresh are on SQLite's serial worker.
         engine.pollAsync(access: hasFullAccess, clipboard: clipboard) { [weak self] result in
@@ -1127,7 +1264,8 @@ final class KeyboardViewController: UIInputViewController {
         historyRecoveryButton.setTitle("Recover history…", for: .normal)
         if newPanel != .history { selecting = false; selected.removeAll() }
         panel = newPanel
-        toolbar.isHidden = newPanel == .voice
+        if newPanel != .localSyncSetup { pasteConfiguration = nil; localSyncSetupStatus = nil }
+        toolbar.isHidden = newPanel == .voice || newPanel == .localSyncSetup
         view.backgroundColor = .secondarySystemBackground
         bodyStack.arrangedSubviews.forEach { bodyStack.removeArrangedSubview($0); $0.removeFromSuperview() }
         switch panel {
@@ -1135,7 +1273,12 @@ final class KeyboardViewController: UIInputViewController {
         case .emoji: buildEmoji()
         case .voice: buildVoice()
         case .wordSettings: buildWordSettings()
+        case .localSyncSetup: buildLocalSyncSetup()
         case .history:
+            if !store.usesSharedContainer {
+                let link = key(localSyncPair == nil ? "Auto sync…" : "Auto sync · configured", icon: nil, special: true) { [weak self] in self?.show(.localSyncSetup) }
+                bodyStack.addArrangedSubview(row([link], height: 28, equal: true))
+            }
             bodyStack.addArrangedSubview(historyStatus)
             bodyStack.addArrangedSubview(historyRecoveryButton)
             bodyStack.addArrangedSubview(table)

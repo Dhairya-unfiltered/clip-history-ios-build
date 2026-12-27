@@ -65,6 +65,24 @@ struct ContentView: View {
                 Section {
                     captureCard
                 } header: { Text("Floating clipboard") }
+                if !monitor.sharedHistory {
+                    Section("Automatic keyboard sync (experimental)") {
+                        Text("When ClipHistory is free-signed, its keyboard has a separate private storage area. One-time pairing enables encrypted device-local sync while the app or PiP is running. No clipboard changes during sync.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button(monitor.localSyncConfigured ? "Copy pairing key again" : "Enable & copy pairing key") {
+                            monitor.copyLocalPairingKey()
+                        }
+                        Text("Copying this setup key temporarily replaces the clipboard for pairing only. Paste it in keyboard history → Auto sync; then copy normally. The setup key expires from the clipboard after two minutes.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if monitor.localSyncConfigured {
+                            Button("Retry local connection") { monitor.retryLocalSync() }
+                            Button("Disable local sync", role: .destructive) { monitor.disableLocalSync() }
+                        }
+                        if let notice = monitor.localSyncNotice {
+                            Text(notice).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 if monitor.isActive || monitor.hasUnreadableSession || monitor.requiresBatchAction || (!monitor.items.isEmpty && !monitor.transferPrepared) {
                     Section { batch } header: { Text("Current session") }
                 } else if monitor.transferPrepared {
@@ -136,7 +154,9 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(monitor.isStarting ? "Starting…" : monitor.isActive ? ((monitor.requiresBatchAction || monitor.pausedForMedia) ? "Capture paused" : "Capture active") : "Capture off")
                         .font(.headline)
-                    Text("Collect copied items while the floating window is on.")
+                    Text(monitor.automaticSync
+                         ? "Copies wait safely for your keyboard while floating capture is on."
+                         : "Collect copied items while the floating window is on.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -151,6 +171,9 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(monitor.isStarting)
+            if let sync = monitor.autoSyncNotice, monitor.sharedHistory {
+                Text(sync).font(.footnote).foregroundStyle(.secondary)
+            }
             if let message = monitor.errorMessage {
                 Text(message).font(.footnote).foregroundStyle(.secondary)
             }
@@ -161,7 +184,7 @@ struct ContentView: View {
     private var batch: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Captured this session").font(.headline)
+                Text(monitor.automaticSync ? "Pending keyboard sync" : "Captured this session").font(.headline)
                 Spacer()
                 Text("\(monitor.items.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
@@ -182,6 +205,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Remove captured clip")
+                            .disabled(monitor.autoSyncInFlight)
                         }
                         .padding(.vertical, 11)
                         if clip.id != monitor.items.last?.id { Divider() }
@@ -199,16 +223,19 @@ struct ContentView: View {
                 Button {
                     if monitor.sharedHistory { monitor.exportToKeyboard() } else { confirmSend = true }
                 } label: {
-                    Label("Send to keyboard", systemImage: "arrow.down.to.line")
+                    Label(monitor.sharedHistory ? "Retry automatic sync" : "Send to keyboard",
+                          systemImage: monitor.sharedHistory ? "arrow.triangle.2.circlepath" : "arrow.down.to.line")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 5)
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(monitor.autoSyncInFlight)
             }
             if monitor.hasUnreadableSession { Button("Retry saved batch") { monitor.retrySessionRead() } }
             if !monitor.items.isEmpty || monitor.hasUnreadableSession || monitor.requiresBatchAction {
                 Button("Clear saved batch", role: .destructive) { confirmClear = true }.font(.subheadline)
+                    .disabled(monitor.autoSyncInFlight)
             }
         }
         .padding(.vertical, 4)

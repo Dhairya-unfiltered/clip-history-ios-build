@@ -1,6 +1,20 @@
 import Foundation
 import CryptoKit
 
+/// Deliberately distinct from Sarvam credentials. A one-time explicit local-pairing
+/// copy must never enter the history database or floating capture outbox.
+enum LocalClipPairing {
+    static let prefix = "cliphistory-sync-v1:"
+    static func encode(_ key: Data) -> String { prefix + key.base64EncodedString() }
+    static func decode(_ text: String) -> Data? {
+        guard text.utf8.count == prefix.utf8.count + 44,
+              text.hasPrefix(prefix),
+              let key = Data(base64Encoded: String(text.dropFirst(prefix.count))),
+              key.count == 32, encode(key).utf8.elementsEqual(text.utf8) else { return nil }
+        return key
+    }
+}
+
 struct HistoryItem: Codable, Equatable, Identifiable {
     let id: UUID
     let text: String

@@ -22,6 +22,7 @@ targets:
     platform: iOS
     sources:
       - path: Shared/ClipboardCore.swift
+      - path: Shared/LocalClipSync.swift
       - path: Shared/UIKitClipboardPort.swift
       - path: Shared/EmojiCatalog.swift
       - path: Shared/VoiceTransfer.swift
@@ -56,6 +57,7 @@ targets:
     platform: iOS
     sources:
       - path: Shared/ClipboardCore.swift
+      - path: Shared/LocalClipSync.swift
       - path: Shared/UIKitClipboardPort.swift
       - path: Shared/EmojiCatalog.swift
       - path: Shared/VoiceTransfer.swift
