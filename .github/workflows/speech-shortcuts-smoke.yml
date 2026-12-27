@@ -1,0 +1,37 @@
+name: Speech shortcuts smoke
+on:
+  push:
+    branches: [speech-shortcuts-sandbox]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile-and-tests:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: swiftc Shared/SpeechShortcuts.swift Shared/SpeechShortcutSync.swift Tests/SpeechShortcutTests.swift -o /tmp/speech-shortcuts-test && /tmp/speech-shortcuts-test
+      - run: bash scripts/test-clipboard-core.sh
+      - run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project ClipboardHistory.xcodeproj -scheme ClipboardHistory -configuration Debug -sdk iphoneos -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO build > /tmp/shortcut-build.log 2>&1 || { tail -120 /tmp/shortcut-build.log; exit 1; }
+          tail -10 /tmp/shortcut-build.log
+  named-board-real-extension:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash scripts/test-speech-shortcut-ui.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: speech-shortcut-simulator-evidence
+          path: |
+            build/keyboard-ui/KeyboardStartup.xcresult
+            build/keyboard-ui/*.log
+            build/keyboard-ui/*.png
+          if-no-files-found: warn
+          retention-days: 5
