@@ -411,19 +411,30 @@ final class CaptureMonitor: NSObject, ObservableObject {
         format.scale = 1
         format.opaque = true
         let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { context in
-            UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1).setFill()
+            // Neutral high-contrast canvas: no status color or copied text in
+            // a window that floats over unrelated apps.
+            UIColor(white: 0.075, alpha: 1).setFill()
             context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            let icon = UIImage(systemName: "keyboard", withConfiguration: UIImage.SymbolConfiguration(pointSize: 50, weight: .medium))?.withTintColor(.white, renderingMode: .alwaysOriginal)
-            icon?.draw(in: CGRect(x: 215, y: 33, width: 50, height: 58))
-            let style = NSMutableParagraphStyle()
-            style.alignment = .center
-            let title: NSString = "ClipHistory"
-            title.draw(in: CGRect(x: 0, y: 105, width: width, height: 43), withAttributes: [.font: UIFont.systemFont(ofSize: 34, weight: .semibold), .foregroundColor: UIColor.white, .paragraphStyle: style])
-            let subtitle = "\(items.count) captured" as NSString
-            subtitle.draw(in: CGRect(x: 0, y: 157, width: width, height: 40), withAttributes: [.font: UIFont.systemFont(ofSize: 25, weight: .medium), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
-            let footer: NSString = requiresBatchAction && !playing ? "Paused · Open ClipHistory" :
-                (playing && isActive ? "Capturing" : "Floating capture")
-            footer.draw(in: CGRect(x: 0, y: 209, width: width, height: 35), withAttributes: [.font: UIFont.systemFont(ofSize: 20), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
+            let secondary = UIColor(white: 0.66, alpha: 1)
+            let icon = UIImage(systemName: "doc.on.clipboard", withConfiguration: UIImage.SymbolConfiguration(pointSize: 24, weight: .medium))?.withTintColor(secondary, renderingMode: .alwaysOriginal)
+            icon?.draw(in: CGRect(x: 29, y: 23, width: 25, height: 30))
+            ("ClipHistory" as NSString).draw(in: CGRect(x: 66, y: 25, width: 360, height: 32),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 23, weight: .semibold), .foregroundColor: secondary])
+
+            let centered = NSMutableParagraphStyle()
+            centered.alignment = .center
+            ("\(items.count)" as NSString).draw(in: CGRect(x: 0, y: 65, width: width, height: 100),
+                withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 76, weight: .regular),
+                                 .foregroundColor: UIColor.white, .paragraphStyle: centered])
+            let description: NSString = items.count == 1 ? "clip captured" : "clips captured"
+            description.draw(in: CGRect(x: 0, y: 168, width: width, height: 38),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 26, weight: .medium),
+                                 .foregroundColor: UIColor.white, .paragraphStyle: centered])
+            let state: NSString = requiresBatchAction && !playing ? "Paused · Open ClipHistory" :
+                (playing && isActive ? "Capturing" : (isStarting ? "Starting…" : "Floating capture"))
+            state.draw(in: CGRect(x: 0, y: 220, width: width, height: 31),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 20),
+                                 .foregroundColor: secondary, .paragraphStyle: centered])
         }
         var pixel: CVPixelBuffer?
         let attributes = [
