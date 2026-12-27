@@ -40,6 +40,32 @@ struct ContentView: View {
         NavigationStack {
             List {
                 Section {
+                    captureCard
+                } header: { Text("Floating capture") }
+                if !monitor.sharedHistory {
+                    Section("Keyboard sync") {
+                        Text("Pair once to sync copies automatically while ClipHistory or its floating window is running. Everything stays on this phone.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button(monitor.localSyncConfigured ? "Copy pairing key again" : "Enable & copy pairing key") {
+                            monitor.copyLocalPairingKey()
+                        }
+                        Text("Copy the setup key, open keyboard History → Auto sync, and paste it there. The key temporarily replaces your clipboard and expires after two minutes.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if monitor.localSyncConfigured {
+                            Button("Retry local connection") { monitor.retryLocalSync() }
+                            Button("Disable local sync", role: .destructive) { monitor.disableLocalSync() }
+                        }
+                        if let notice = monitor.localSyncNotice {
+                            Text(notice).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if monitor.isActive || monitor.hasUnreadableSession || monitor.requiresBatchAction || (!monitor.items.isEmpty && !monitor.transferPrepared) {
+                    Section { batch } header: { Text("Captured clips") }
+                } else if monitor.transferPrepared {
+                    Section { transferred }
+                }
+                Section {
                     Button { showVoice = true } label: {
                         toolRow("Voice", detail: monitor.isActive || monitor.isStarting ? "Stop floating capture first" : "Sarvam dictation", icon: "mic")
                     }
@@ -62,14 +88,6 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                 } header: { Text("Keyboard tools") }
-                Section {
-                    captureCard
-                } header: { Text("Floating clipboard") }
-                if monitor.isActive || monitor.hasUnreadableSession || monitor.requiresBatchAction || (!monitor.items.isEmpty && !monitor.transferPrepared) {
-                    Section { batch } header: { Text("Current session") }
-                } else if monitor.transferPrepared {
-                    Section { transferred }
-                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("ClipHistory")
@@ -136,7 +154,9 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(monitor.isStarting ? "Starting…" : monitor.isActive ? ((monitor.requiresBatchAction || monitor.pausedForMedia) ? "Capture paused" : "Capture active") : "Capture off")
                         .font(.headline)
-                    Text("Collect copied items while the floating window is on.")
+                    Text(monitor.automaticSync
+                         ? "Copies wait safely for your keyboard while floating capture is on."
+                         : "Collect copied items while the floating window is on.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -144,13 +164,21 @@ struct ContentView: View {
             Button {
                 monitor.togglePiP()
             } label: {
-                Label(monitor.isStarting ? "Starting…" : monitor.isActive ? "Stop capture" : "Start floating capture",
+                Label(monitor.isStarting ? "Starting…" : monitor.isActive ? "Stop capture" : "Start capture",
                       systemImage: monitor.isActive ? "pip.exit" : "pip.enter")
                     .font(.body.weight(.semibold))
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
+            .foregroundStyle(Color(uiColor: .systemBackground))
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity)
+            .background(Color(uiColor: .label), in: RoundedRectangle(cornerRadius: 11))
+            .opacity(monitor.isStarting ? 0.45 : 1)
             .disabled(monitor.isStarting)
+            if let sync = monitor.autoSyncNotice, monitor.sharedHistory {
+                Text(sync).font(.footnote).foregroundStyle(.secondary)
+            }
             if let message = monitor.errorMessage {
                 Text(message).font(.footnote).foregroundStyle(.secondary)
             }
@@ -161,7 +189,7 @@ struct ContentView: View {
     private var batch: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Captured this session").font(.headline)
+                Text(monitor.automaticSync ? "Pending keyboard sync" : "Captured this session").font(.headline)
                 Spacer()
                 Text("\(monitor.items.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
@@ -175,6 +203,8 @@ struct ContentView: View {
                             Image(systemName: clip.text.hasPrefix("http") ? "link" : "text.alignleft")
                                 .foregroundStyle(.secondary)
                             Text(clip.text)
+                                .font(.body)
+                                .lineSpacing(2)
                                 .lineLimit(3)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Button(role: .destructive) { monitor.remove([clip.id]) } label: {
@@ -182,6 +212,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Remove captured clip")
+                            .disabled(monitor.autoSyncInFlight)
                         }
                         .padding(.vertical, 11)
                         if clip.id != monitor.items.last?.id { Divider() }
@@ -199,16 +230,20 @@ struct ContentView: View {
                 Button {
                     if monitor.sharedHistory { monitor.exportToKeyboard() } else { confirmSend = true }
                 } label: {
-                    Label("Send to keyboard", systemImage: "arrow.down.to.line")
+                    Label(monitor.sharedHistory ? "Retry automatic sync" : (monitor.localSyncConfigured ? "Send manually" : "Send to keyboard"),
+                          systemImage: monitor.sharedHistory ? "arrow.triangle.2.circlepath" : "arrow.down.to.line")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 5)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
+                .tint(.primary)
+                .disabled(monitor.autoSyncInFlight)
             }
             if monitor.hasUnreadableSession { Button("Retry saved batch") { monitor.retrySessionRead() } }
             if !monitor.items.isEmpty || monitor.hasUnreadableSession || monitor.requiresBatchAction {
                 Button("Clear saved batch", role: .destructive) { confirmClear = true }.font(.subheadline)
+                    .disabled(monitor.autoSyncInFlight)
             }
         }
         .padding(.vertical, 4)
@@ -216,9 +251,9 @@ struct ContentView: View {
 
     private var transferred: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(monitor.sharedHistory ? "Sent to your keyboard" : "Transfer ready", systemImage: "checkmark.circle.fill")
+            Label(monitor.sharedHistory ? "Sent to your keyboard" : "Transfer ready", systemImage: "checkmark.circle")
                 .font(.headline)
-                .foregroundStyle(.green)
+                .foregroundStyle(.primary)
             Text(monitor.sharedHistory ? "Your captured batch is in keyboard history." : "Open the ClipHistory keyboard to import the batch before copying anything else.")
                 .font(.subheadline).foregroundStyle(.secondary)
             if !monitor.sharedHistory {

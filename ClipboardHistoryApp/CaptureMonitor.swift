@@ -16,6 +16,16 @@ final class CaptureMonitor: NSObject, ObservableObject {
     @Published private(set) var transferPrepared = false
     @Published private(set) var hasUnreadableSession = false
     @Published private(set) var requiresBatchAction = false
+    @Published private(set) var autoSyncInFlight = false
+    @Published private(set) var autoSyncNotice: String?
+    private var nextAutoSyncAttempt: TimeInterval = 0
+    private var waitingForAutoSyncCapacity = false
+    @Published private(set) var localSyncConfigured = LocalClipSyncKeyStore.load() != nil
+    @Published private(set) var localSyncNotice: String?
+    private let localSyncServer = LocalClipSyncServer()
+    private var runningLocalKey: Data?
+    private var localSyncGeneration = UUID()
+    var automaticSync: Bool { sharedHistory || localSyncConfigured }
     private let sessionStore = FloatingCaptureStore()
     private var committedBatch = FloatingCaptureBatch()
     private let store = HistoryStore.shared
@@ -54,6 +64,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
     deinit {
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
         captureTimer?.invalidate()
+        localSyncServer.stop()
     }
 
     private func loadSession() {
@@ -72,6 +83,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
     func retrySessionRead() {
         guard !isActive && !isStarting else { return }
         loadSession()
+        nextAutoSyncAttempt = 0
+        syncSharedBatchIfNeeded()
     }
 
     private func commit(_ next: FloatingCaptureBatch, allowRecovery: Bool = false) throws {
@@ -94,6 +107,10 @@ final class CaptureMonitor: NSObject, ObservableObject {
 
     /// Intended for an explicitly confirmed Clear saved batch action.
     func clearSession() {
+        // A shared batch currently being committed cannot be "unsent".
+        guard !autoSyncInFlight else { return }
+        waitingForAutoSyncCapacity = false
+        autoSyncNotice = nil
         do {
             try commit(FloatingCaptureBatch())
             requiresBatchAction = false
@@ -144,6 +161,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
     func setForeground(_ active: Bool) {
         foreground = active
         if active {
+            localSyncConfigured = LocalClipSyncKeyStore.load() != nil
+            syncSharedBatchIfNeeded()
             if isActive && playing { captureIfChanged() }
             renderFrame()
         }
@@ -272,6 +291,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
     }
 
     private func updateTimer() {
+        updateLocalSyncServer()
         if (foreground || isActive) && captureTimer == nil {
             let timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
                 guard let self = self else { return }
@@ -283,6 +303,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
                         self.controller?.invalidatePlaybackState()
                     } else { self.captureIfChanged() }
                 }
+                self.syncSharedBatchIfNeeded()
+                self.updateLocalSyncServer()
                 if self.foreground || self.isActive { self.renderFrame() }
             }
             RunLoop.main.add(timer, forMode: .common)
@@ -293,14 +315,157 @@ final class CaptureMonitor: NSObject, ObservableObject {
         }
     }
 
+    /// Explicit one-time setup. This is the only new clipboard write: the user
+    /// pressed Copy pairing key, not an automatic history transfer. The key is
+    /// this-device-only, expires from the clipboard, and is filtered from history.
+    func copyLocalPairingKey() {
+        guard !sharedHistory else { return }
+        let key: Data
+        if let existing = LocalClipSyncKeyStore.load() {
+            key = existing
+        } else if let created = LocalClipSyncKeyStore.random(), LocalClipSyncKeyStore.save(created) {
+            key = created
+        } else {
+            localSyncNotice = "Could not create a private pairing key."
+            return
+        }
+        // The keychain is the only durable key store; this text is intentionally
+        // copied by the user once for the keyboard setup.
+        let token = LocalClipPairing.encode(key)
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: token]],
+                                      options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+        let count = clipboard.changeCount
+        if UIPasteboard.general.string == token && clipboard.changeCount == count {
+            lastChange = count
+            blockedChange = nil
+            localSyncConfigured = true
+            localSyncNotice = "Key copied. Open keyboard history → Auto sync → Paste pairing key. Then copy normally."
+        } else {
+            localSyncConfigured = true
+            localSyncNotice = "Pairing key created, but copying was not confirmed. Try Copy pairing key again."
+        }
+        _ = scrubExactSecret(token)
+        _ = store.scrubExactSecret(token)
+        updateLocalSyncServer()
+    }
+
+    func retryLocalSync() {
+        guard localSyncConfigured else { return }
+        stopLocalSyncServer()
+        updateLocalSyncServer()
+        localSyncNotice = "Local connection restarted. Open the ClipHistory keyboard."
+    }
+
+    func disableLocalSync() {
+        guard !sharedHistory, LocalClipSyncKeyStore.remove() else { return }
+        localSyncConfigured = false
+        localSyncNotice = "Auto sync disabled. Pending clips are kept."
+        waitingForAutoSyncCapacity = false
+        stopLocalSyncServer()
+    }
+
+    private func localSyncAvailableNow() -> Bool {
+        !sharedHistory && localSyncConfigured &&
+        (foreground || (isActive && playing && controller?.isPictureInPictureSuspended != true))
+    }
+
+    private func stopLocalSyncServer() {
+        guard runningLocalKey != nil else { return }
+        runningLocalKey = nil
+        localSyncGeneration = UUID()
+        localSyncServer.stop()
+    }
+
+    private func updateLocalSyncServer() {
+        guard localSyncAvailableNow() else { stopLocalSyncServer(); return }
+        // Do not repeatedly query Keychain on the capture timer.
+        guard runningLocalKey == nil, let key = LocalClipSyncKeyStore.load() else { return }
+        runningLocalKey = key
+        let generation = UUID()
+        localSyncGeneration = generation
+        localSyncServer.start(pair: key, pending: { [weak self] in
+            guard let self, self.localSyncGeneration == generation, self.localSyncAvailableNow(),
+                  !self.hasUnreadableSession else { return [] }
+            // Oldest clips first. The wire codec applies a separate strict cap
+            // to the authenticated payload. Keep the entire durable outbox.
+            return Array(self.committedBatch.items.suffix(LocalClipSyncWire.maxItems).reversed())
+        }, acknowledge: { [weak self] clips in
+            guard let self, self.localSyncGeneration == generation, self.localSyncAvailableNow(),
+                  !self.hasUnreadableSession else { return false }
+            if clips.isEmpty { return true }
+            // Client sends this only after importHistoryAsync actually succeeds.
+            do {
+                try self.commit(self.committedBatch.acknowledging(clips), allowRecovery: true)
+                self.localSyncNotice = "Clips synced automatically to keyboard."
+                if self.waitingForAutoSyncCapacity {
+                    self.waitingForAutoSyncCapacity = false
+                    self.requiresBatchAction = false
+                    self.errorMessage = nil
+                }
+                self.renderFrame()
+                return true
+            } catch {
+                self.localSyncNotice = "Keyboard received clips. Pending confirmation kept for safe retry."
+                return false
+            }
+        }, unavailable: { [weak self] in
+            guard let self, self.localSyncGeneration == generation else { return }
+            // Keep key and pending data but do not retry/bind every timer tick.
+            self.localSyncNotice = "Device-local sync unavailable. Tap Retry local connection, or use Send."
+        })
+    }
+
+    /// The batch is a durable outbox until the shared SQLite transaction confirms
+    /// import. Repeat imports are harmless: HistoryStore preserves identity and
+    /// honors tombstones. Acknowledging a snapshot never removes a concurrent recopy.
+    private func syncSharedBatchIfNeeded() {
+        guard sharedHistory, !hasUnreadableSession, !autoSyncInFlight,
+              foreground || (isActive && playing && controller?.isPictureInPictureSuspended != true),
+              !committedBatch.items.isEmpty, committedBatch.limitProblem == nil,
+              ProcessInfo.processInfo.systemUptime >= nextAutoSyncAttempt else { return }
+        let sent = committedBatch.items
+        autoSyncInFlight = true
+        store.importHistoryAsync(sent) { [weak self] ok in
+            guard let self else { return }
+            self.autoSyncInFlight = false
+            if ok {
+                do {
+                    try self.commit(self.committedBatch.acknowledging(sent), allowRecovery: true)
+                    self.nextAutoSyncAttempt = 0
+                    self.autoSyncNotice = "Synced to keyboard automatically."
+                    if self.waitingForAutoSyncCapacity {
+                        self.waitingForAutoSyncCapacity = false
+                        if self.committedBatch.limitProblem == nil {
+                            self.requiresBatchAction = false
+                            self.errorMessage = nil
+                        }
+                    }
+                } catch {
+                    // Both a crash and an outbox write failure leave the same
+                    // snapshot available for idempotent retry, not data loss.
+                    self.nextAutoSyncAttempt = ProcessInfo.processInfo.systemUptime + 4
+                    self.autoSyncNotice = "Keyboard received clips, but confirmation could not be saved. Retrying without changing the clipboard."
+                }
+            } else {
+                self.nextAutoSyncAttempt = ProcessInfo.processInfo.systemUptime + 4
+                self.autoSyncNotice = "Waiting to sync saved clips to keyboard. Your copies are kept."
+            }
+            self.renderFrame()
+            self.syncSharedBatchIfNeeded()
+        }
+    }
+
     private func captureIfChanged() {
-        guard isActive, playing, controller?.isPictureInPictureSuspended != true else { return }
+        guard isActive, playing, !waitingForAutoSyncCapacity,
+              controller?.isPictureInPictureSuspended != true else { return }
         let current = clipboard.changeCount
         guard current != lastChange, current != blockedChange else { return }
         let snapshot = clipboard.read()
         switch snapshot.content {
         case .text(let text) where !text.isEmpty:
-            if SarvamKeyStore.matchesSavedKey(text) { lastChange = snapshot.count; blockedChange = nil; return }
+            if SarvamKeyStore.matchesSavedKey(text) || LocalClipPairing.decode(text) != nil {
+                lastChange = snapshot.count; blockedChange = nil; return
+            }
             do {
                 let candidate = try committedBatch.capturing(text)
                 try commit(candidate)
@@ -308,8 +473,20 @@ final class CaptureMonitor: NSObject, ObservableObject {
                 errorMessage = nil
                 lastChange = snapshot.count
                 blockedChange = nil
+                syncSharedBatchIfNeeded()
             } catch let limit as FloatingCaptureBatch.Limit {
-                pauseForBatchAction(limit.localizedDescription + " Previous clips are kept. Resume capture and copy again when ready.", rejectedCount: snapshot.count)
+                // A full shared outbox may drain as soon as the importer commits.
+                // Keep the current clipboard count eligible for retry after the
+                // acknowledgement; never overwrite it or pretend it was captured.
+                if automaticSync, limit != .itemTooLarge, !committedBatch.items.isEmpty,
+                   committedBatch.limitProblem == nil {
+                    waitingForAutoSyncCapacity = true
+                    let notice = "Waiting for keyboard sync. Keep this copy until capture resumes."
+                    if sharedHistory { autoSyncNotice = notice } else { localSyncNotice = notice }
+                    syncSharedBatchIfNeeded()
+                } else {
+                    pauseForBatchAction(limit.localizedDescription + " Previous clips are kept. Resume capture and copy again when ready.", rejectedCount: snapshot.count)
+                }
             } catch {
                 pauseForBatchAction("Could not save this clip. Previous clips are kept. Send or remove saved clips, then retry.", rejectedCount: snapshot.count)
             }
@@ -337,7 +514,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
     }
 
     func remove(_ ids: Set<UUID>) {
-        guard !hasUnreadableSession else { return }
+        guard !hasUnreadableSession, !autoSyncInFlight else { return }
+        waitingForAutoSyncCapacity = false
         let next = committedBatch.removing(ids)
         guard next != committedBatch else { return }
         do {
@@ -348,6 +526,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
             requiresBatchAction = problem != nil
             errorMessage = problem.map { _ in "Previous batch is still over the floating limit. Remove more clips." }
             renderFrame()
+            syncSharedBatchIfNeeded()
         } catch {
             pauseForBatchAction("Could not remove clips safely. Previous clips are kept.")
         }
@@ -365,10 +544,11 @@ final class CaptureMonitor: NSObject, ObservableObject {
         }
         EmojiAliases.shared.reload()
         if sharedHistory {
-            guard store.importHistory(items) else {
-                errorMessage = "Could not save the transfer. Your captured clips are still here."
-                return
-            }
+            // App-group captures are already synced from their durable outbox.
+            // The legacy explicit action is just a retry, never a clipboard write.
+            nextAutoSyncAttempt = 0
+            syncSharedBatchIfNeeded()
+            return
         } else {
             let transfer = HistoryTransfer(items: items, emojiAliases: EmojiAliases.shared.values, origin: "app", deletions: nil)
             // A bounded raw text batch can still expand under JSON escaping. Check the
@@ -411,19 +591,30 @@ final class CaptureMonitor: NSObject, ObservableObject {
         format.scale = 1
         format.opaque = true
         let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { context in
-            UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1).setFill()
+            // Neutral high-contrast canvas: no status color or copied text in
+            // a window that floats over unrelated apps.
+            UIColor(white: 0.075, alpha: 1).setFill()
             context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            let icon = UIImage(systemName: "keyboard", withConfiguration: UIImage.SymbolConfiguration(pointSize: 50, weight: .medium))?.withTintColor(.white, renderingMode: .alwaysOriginal)
-            icon?.draw(in: CGRect(x: 215, y: 33, width: 50, height: 58))
-            let style = NSMutableParagraphStyle()
-            style.alignment = .center
-            let title: NSString = "ClipHistory"
-            title.draw(in: CGRect(x: 0, y: 105, width: width, height: 43), withAttributes: [.font: UIFont.systemFont(ofSize: 34, weight: .semibold), .foregroundColor: UIColor.white, .paragraphStyle: style])
-            let subtitle = "\(items.count) captured" as NSString
-            subtitle.draw(in: CGRect(x: 0, y: 157, width: width, height: 40), withAttributes: [.font: UIFont.systemFont(ofSize: 25, weight: .medium), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
-            let footer: NSString = requiresBatchAction && !playing ? "Paused · Open ClipHistory" :
-                (playing && isActive ? "Capturing" : "Floating capture")
-            footer.draw(in: CGRect(x: 0, y: 209, width: width, height: 35), withAttributes: [.font: UIFont.systemFont(ofSize: 20), .foregroundColor: UIColor.lightGray, .paragraphStyle: style])
+            let secondary = UIColor(white: 0.66, alpha: 1)
+            let icon = UIImage(systemName: "doc.on.clipboard", withConfiguration: UIImage.SymbolConfiguration(pointSize: 24, weight: .medium))?.withTintColor(secondary, renderingMode: .alwaysOriginal)
+            icon?.draw(in: CGRect(x: 29, y: 23, width: 25, height: 30))
+            ("ClipHistory" as NSString).draw(in: CGRect(x: 66, y: 25, width: 360, height: 32),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 23, weight: .semibold), .foregroundColor: secondary])
+
+            let centered = NSMutableParagraphStyle()
+            centered.alignment = .center
+            ("\(items.count)" as NSString).draw(in: CGRect(x: 0, y: 65, width: width, height: 100),
+                withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 76, weight: .regular),
+                                 .foregroundColor: UIColor.white, .paragraphStyle: centered])
+            let description: NSString = automaticSync ? "pending sync" : (items.count == 1 ? "clip captured" : "clips captured")
+            description.draw(in: CGRect(x: 0, y: 168, width: width, height: 38),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 26, weight: .medium),
+                                 .foregroundColor: UIColor.white, .paragraphStyle: centered])
+            let state: NSString = requiresBatchAction && !playing ? "Paused · Open ClipHistory" :
+                (playing && isActive ? "Capturing" : (isStarting ? "Starting…" : "Floating capture"))
+            state.draw(in: CGRect(x: 0, y: 220, width: width, height: 31),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 20),
+                                 .foregroundColor: secondary, .paragraphStyle: centered])
         }
         var pixel: CVPixelBuffer?
         let attributes = [
@@ -465,20 +656,19 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
         }
         isStarting = false
         errorMessage = nil
-        // Only a successful shared-container storage transfer is a confirmed import.
-        // Free-signing clipboard transfer is merely prepared, not known imported.
-        // Preserve such a batch until the user explicitly clears or removes it.
+        // Never discard an old transfer snapshot merely because a new session
+        // started. A shared-container batch is acknowledged only by its import.
         isActive = true
         if transferPrepared {
             var next = committedBatch
-            if sharedHistory { next = FloatingCaptureBatch() }
-            else { next.transferPrepared = false }
+            next.transferPrepared = false
             do { try commit(next) }
             catch { pauseForBatchAction("Could not prepare a new session safely. Previous clips are kept.") }
         }
         lastChange = clipboard.changeCount
         blockedChange = nil
         updateTimer()
+        syncSharedBatchIfNeeded()
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard controller === pictureInPictureController else { return }
@@ -515,6 +705,8 @@ extension CaptureMonitor: AVPictureInPictureControllerDelegate, AVPictureInPictu
             errorMessage = nil
         }
         self.playing = playing
+        updateLocalSyncServer()
+        if playing { syncSharedBatchIfNeeded() }
         pictureInPictureController.invalidatePlaybackState()
         renderFrame()
     }
