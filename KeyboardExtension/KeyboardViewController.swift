@@ -534,6 +534,14 @@ final class KeyboardViewController: UIInputViewController {
         }, for: .touchUpInside)
         clear.heightAnchor.constraint(equalToConstant: 36).isActive = true
         bodyStack.addArrangedSubview(clear)
+        if !SpeechShortcutStore.shared {
+            let importShortcuts = key("Import speech shortcuts", special: true) { [weak self] in
+                if SpeechShortcutSync.receive() { self?.showFailure("Speech shortcuts imported.") }
+                else { self?.showFailure("Shortcut transfer unavailable or expired. Send again from ClipHistory; both stores need the same Sarvam key.") }
+            }
+            importShortcuts.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            bodyStack.addArrangedSubview(importShortcuts)
+        }
         bodyStack.addArrangedSubview(key("ABC", special: true) { [weak self] in self?.show(.keys) })
     }
 

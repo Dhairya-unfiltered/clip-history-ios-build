@@ -22,3 +22,7 @@ swiftc Shared/ClipboardCore.swift KeyboardExtension/HistoryStore.swift Clipboard
 
 # Wire cryptography and bounded payload checks. Physical iPhone/PiP proof is separate.
 bash scripts/test-local-clip-sync.sh --loopback
+
+# Dictation shortcuts, literal escape, exact replacements, and encrypted transfer.
+swiftc Shared/SpeechShortcuts.swift Shared/SpeechShortcutSync.swift Tests/SpeechShortcutTests.swift -o "$TMP_DIR/speech-shortcuts-tests"
+"$TMP_DIR/speech-shortcuts-tests"
