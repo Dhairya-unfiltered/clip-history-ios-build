@@ -34,9 +34,10 @@ assert marker in s
 s=s.replace(marker,marker+'\n        precondition(SarvamKeyStore.save("synthetic-shortcut-fixture-not-real"))',1)
 needle='if SpeechShortcutSync.receive() { self?.showFailure("Speech shortcuts imported.") }'
 assert needle in s
-s=s.replace(needle,'''if SpeechShortcutSync.receive() {
+s=s.replace(needle,'''let clipboardCount = UIPasteboard.general.changeCount
+                if SpeechShortcutSync.receive() {
                     precondition(SpeechShortcutRules.expand("use email", shortcuts: SpeechShortcutStore.load() ?? []) == "use fixture@example.invalid")
-                    precondition(UIPasteboard.general.string == "fixture-sentinel-clipboard")
+                    precondition(UIPasteboard.general.changeCount == clipboardCount)
                     self?.showFailure("Speech shortcuts imported.")
                 }''',1)
 p.write_text(s)
