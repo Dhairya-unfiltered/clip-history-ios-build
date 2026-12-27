@@ -78,11 +78,20 @@ enum SpeechShortcutRules {
     }
 }
 
+struct SpeechShortcutSnapshot: Codable, Equatable {
+    var id: UUID
+    var createdAt: Date
+    var shortcuts: [SpeechShortcut]
+    var valid: Bool { createdAt.timeIntervalSinceReferenceDate.isFinite && SpeechShortcutRules.validate(shortcuts) == shortcuts }
+}
+
 enum SpeechShortcutStore {
     struct State: Codable {
         var shortcuts = [SpeechShortcut]()
         var importedIDs = [UUID]()
         var lastImportedAt: Date?
+        var revision: UUID?
+        var revisedAt: Date?
     }
     enum LoadError: Error { case invalidFile }
     private static var sharedDirectory: URL? {
@@ -110,21 +119,40 @@ enum SpeechShortcutStore {
         do {
             var state = try read(url)
             state.shortcuts = validated
+            state.revision = UUID()
+            state.revisedAt = Date()
             try write(state, to: url)
             return true
         } catch { return false }
     }
     static func importSnapshot(_ items: [SpeechShortcut], id: UUID, createdAt: Date) -> Bool {
-        guard let url = fileURL, let items = SpeechShortcutRules.validate(items) else { return false }
+        guard let url = fileURL else { return false }
+        return importSnapshot(items, id: id, createdAt: createdAt, to: url)
+    }
+    static func importSnapshot(_ items: [SpeechShortcut], id: UUID, createdAt: Date, to url: URL) -> Bool {
+        guard let items = SpeechShortcutRules.validate(items) else { return false }
         do {
             var state = try read(url)
+            guard createdAt.timeIntervalSinceReferenceDate.isFinite else { return false }
+            if state.revision == id { return state.shortcuts == items }
             guard !state.importedIDs.contains(id), state.lastImportedAt.map({ createdAt > $0 }) ?? true else { return false }
             state.shortcuts = items
             state.importedIDs = Array((state.importedIDs + [id]).suffix(128))
             state.lastImportedAt = createdAt
+            state.revision = id
+            state.revisedAt = createdAt
             try write(state, to: url)
             return true
         } catch { return false }
+    }
+    static func snapshot() -> SpeechShortcutSnapshot? {
+        guard let url = fileURL, let state = try? read(url),
+              let id = state.revision, let date = state.revisedAt else { return nil }
+        return SpeechShortcutSnapshot(id: id, createdAt: date, shortcuts: state.shortcuts)
+    }
+    static func importSnapshot(_ snapshot: SpeechShortcutSnapshot) -> Bool {
+        guard snapshot.valid else { return false }
+        return importSnapshot(snapshot.shortcuts, id: snapshot.id, createdAt: snapshot.createdAt)
     }
     static func read(_ url: URL) throws -> State {
         guard FileManager.default.fileExists(atPath: url.path) else { return State() }

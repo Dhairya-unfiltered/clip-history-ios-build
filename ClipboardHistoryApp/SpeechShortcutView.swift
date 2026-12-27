@@ -7,6 +7,8 @@ struct SpeechShortcutView: View {
     @State private var saved = SpeechShortcutStore.load() ?? []
     @State private var reveal = false
     @State private var discard = false
+    @State private var syncText = ""
+    @FocusState private var syncFocus: Bool
     @State private var unreadable = SpeechShortcutStore.load() == nil
 
     var body: some View {
@@ -37,16 +39,20 @@ struct SpeechShortcutView: View {
                 }
                 Section {
                     if !SpeechShortcutStore.shared {
-                        Button("Send shortcuts to keyboard") {
-                            guard save() else { return }
-                            if SpeechShortcutSync.send(shortcuts) {
-                                status = "Ready for 5 minutes. Hold the keyboard suggestion strip, then tap Import speech shortcuts."
-                            } else {
-                                status = "Transfer unavailable. Set the same Sarvam key in the app and keyboard. Your app shortcuts are saved; ordinary clipboard is unchanged."
-                            }
-                        }.disabled(unreadable)
-                        Text("Free signing may separate storage. Use the same Sarvam key in both. This transfer leaves your clipboard unchanged.")
+                        Text(LocalClipSyncKeyStore.load() == nil
+                             ? "Pair your keyboard using Floating clipboard → Auto sync first."
+                             : "Once paired, shortcuts update automatically when ClipHistory keyboard opens while the app or floating clipboard is active.")
                             .font(.caption).foregroundStyle(.secondary)
+                        Button("Save & open keyboard") {
+                            guard save() else { return }
+                            syncFocus = true
+                        }.disabled(unreadable || LocalClipSyncKeyStore.load() == nil)
+                        TextField("Tap to open ClipHistory keyboard", text: $syncText)
+                            .focused($syncFocus)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("ShortcutSyncField")
+                            .disabled(LocalClipSyncKeyStore.load() == nil)
                     } else {
                         Text("Shortcuts are shared directly with your keyboard.").font(.caption).foregroundStyle(.secondary)
                     }
@@ -73,10 +79,9 @@ struct SpeechShortcutView: View {
             return false
         }
         guard SpeechShortcutStore.save(validated) else { status = "Could not save shortcuts. Previous data retained."; return false }
-        if validated != saved && !SpeechShortcutStore.shared { SpeechShortcutSync.cancelPending() }
         shortcuts = validated
         saved = validated
-        status = SpeechShortcutStore.shared ? "Saved on this device." : "Saved in the app. Send shortcuts to update the keyboard."
+        status = SpeechShortcutStore.shared ? "Saved on this device." : "Saved in the app. Open ClipHistory keyboard to sync."
         return true
     }
 }

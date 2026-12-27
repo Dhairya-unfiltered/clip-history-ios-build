@@ -1,0 +1,38 @@
+name: Combined shortcut local sync proof
+on:
+  push:
+    branches: [shortcut-loopback-sandbox]
+permissions:
+  contents: read
+concurrency:
+  group: shortcut-loopback-sandbox
+  cancel-in-progress: true
+jobs:
+  core:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash scripts/test-clipboard-core.sh
+      - run: |
+          node Tests/VoiceCaptureInteractionTest.js
+          swiftc -framework Security Shared/SarvamKeyStore.swift KeyboardExtension/SarvamVoiceStream.swift Tests/SarvamVoiceEnvelopeTests.swift -o /tmp/sarvam-voice-tests && /tmp/sarvam-voice-tests
+          xcodegen generate
+          xcodebuild -project ClipboardHistory.xcodeproj -scheme ClipboardHistory -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
+  actual-keyboard:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash scripts/test-shortcut-local-sync-ui.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shortcut-sync-evidence
+          path: |
+            build/keyboard-ui/KeyboardStartup.xcresult
+            build/keyboard-ui/*.log
+            build/keyboard-ui/*.png
+          if-no-files-found: warn

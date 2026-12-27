@@ -34,6 +34,11 @@ import Foundation
         var offerCount = 0
         var ackCount = 0
         var unavailable = false
+        let shortcut = SpeechShortcut(trigger: "email", value: "test@example.invalid")
+        let initial = SpeechShortcutSnapshot(id: UUID(), createdAt: Date(), shortcuts: [shortcut])
+        var shortcutOffer = initial
+        var shortcutAcks = 0
+        let shortcutFile = root.appendingPathComponent("keyboard-shortcuts.json")
         server.start(pair: pair, pending: {
             offerCount += 1
             return Array(batch.items.reversed())
@@ -41,7 +46,7 @@ import Foundation
             ackCount += 1
             batch = batch.acknowledging(clips)
             return true
-        }, unavailable: { unavailable = true })
+        }, shortcuts: { shortcutOffer }, shortcutAcknowledged: { _ in shortcutAcks += 1 }, unavailable: { unavailable = true })
         RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         require(!unavailable, "Loopback listener started")
         var wrongDone: Bool?
@@ -50,6 +55,33 @@ import Foundation
         }, completed: { wrongDone = $0 })
         wait { wrongDone != nil }
         require(wrongDone == false && offerCount == 0 && ackCount == 0, "Wrong secret never accesses outbox")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        var shortcutDone: Bool?
+        client.pullShortcuts(pair: wrong, seen: nil, durableImport: { _, _ in fatalError("Unauthenticated shortcut") }, completed: { shortcutDone = $0 })
+        wait { shortcutDone != nil }
+        require(shortcutDone == false && shortcutAcks == 0, "Wrong secret never gets shortcut")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        shortcutDone = nil
+        client.pullShortcuts(pair: pair, seen: nil, durableImport: { snapshot, finish in
+            require(snapshot == initial, "authenticated shortcut snapshot exact")
+            finish(false)
+        }, completed: { shortcutDone = $0 })
+        wait { shortcutDone != nil }
+        require(shortcutDone == false && shortcutAcks == 0 && batch.items.count == 3, "Shortcut failed import retains clips")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        shortcutDone = nil
+        client.pullShortcuts(pair: pair, seen: nil, durableImport: { snapshot, finish in
+            guard let snapshot else { finish(false); return }
+            finish(SpeechShortcutStore.importSnapshot(snapshot.shortcuts, id: snapshot.id, createdAt: snapshot.createdAt, to: shortcutFile))
+        }, completed: { shortcutDone = $0 })
+        wait { shortcutDone != nil && shortcutAcks == 1 }
+        require(shortcutDone == true && ackCount == 0 && batch.items.count == 3, "Durable shortcut ACK never retires clips")
+        require((try? SpeechShortcutStore.read(shortcutFile).shortcuts) == [shortcut], "shortcut durable exact")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        shortcutDone = nil
+        client.pullShortcuts(pair: pair, seen: initial.id, durableImport: { snapshot, finish in finish(snapshot == nil) }, completed: { shortcutDone = $0 })
+        wait { shortcutDone != nil }
+        require(shortcutDone == true && shortcutAcks == 1, "Known revision omitted")
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         var failDone: Bool?
         client.pull(pair: pair, durableImport: { clips, finish in

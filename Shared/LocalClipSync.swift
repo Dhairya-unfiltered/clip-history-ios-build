@@ -56,7 +56,7 @@ enum LocalClipSyncWire {
     static let host = NWEndpoint.Host.ipv4(.loopback)
 
     enum Failure: Error { case invalid, tooLarge }
-    enum Role: String { case request, batch, ack, receipt }
+    enum Role: String { case request, batch, ack, receipt, shortcutBatch, shortcutAck, shortcutReceipt }
     static func sessionKey(pair: Data, challenge: Data) throws -> SymmetricKey {
         guard pair.count == 32, challenge.count == 32 else { throw Failure.invalid }
         return HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: pair),
@@ -90,6 +90,15 @@ enum LocalClipSyncWire {
         }
         return (offered, encoded)
     }
+    static let maxShortcutFrame = SpeechShortcutRules.maxBytes + 2048
+    struct ShortcutOffer: Codable { var snapshot: SpeechShortcutSnapshot? }
+    static func shortcutOffer(_ snapshot: SpeechShortcutSnapshot?, seen: UUID?) throws -> Data {
+        if let snapshot, !snapshot.valid { throw Failure.invalid }
+        let bytes = try JSONEncoder().encode(ShortcutOffer(snapshot: snapshot?.id == seen ? nil : snapshot))
+        guard bytes.count <= maxShortcutFrame - 32 else { throw Failure.tooLarge }
+        return bytes
+    }
+    static func shortcutDigest(_ bytes: Data) -> Data { Data(SHA256.hash(data: bytes)) }
     static func params() -> NWParameters {
         let p = NWParameters.tcp
         p.requiredInterfaceType = .loopback
@@ -175,7 +184,7 @@ final class LocalClipSyncServer {
     private var channel: ClipSyncChannel?
     private var generation = UUID()
     func start(pair: Data, pending: @escaping () -> [HistoryItem],
-               acknowledge: @escaping ([HistoryItem]) -> Bool, unavailable: @escaping () -> Void) {
+               acknowledge: @escaping ([HistoryItem]) -> Bool, shortcuts: @escaping () -> SpeechShortcutSnapshot? = { nil }, shortcutAcknowledged: @escaping (UUID) -> Void = { _ in }, unavailable: @escaping () -> Void) {
         queue.async {
             self.stopWork()
             guard pair.count == 32 else { return }
@@ -204,7 +213,36 @@ final class LocalClipSyncServer {
                               let key = try? LocalClipSyncWire.sessionKey(pair: pair, challenge: challenge) else { channel?.close(); return }
                         channel.send(challenge) {
                             channel.read(limit: 256) { request in
-                                guard (try? LocalClipSyncWire.open(request, key: key, role: .request)) == Data("pull".utf8) else { channel.close(); return }
+                                guard let request = try? LocalClipSyncWire.open(request, key: key, role: .request),
+                                      let command = String(data: request, encoding: .utf8) else { channel.close(); return }
+                                if command.hasPrefix("shortcut-pull:") {
+                                    let raw = String(command.dropFirst(14))
+                                    guard raw == "-" || UUID(uuidString: raw) != nil else { channel.close(); return }
+                                    DispatchQueue.main.async {
+                                        let snapshot = shortcuts()
+                                        self.queue.async {
+                                            guard self.generation == token, self.channel === channel,
+                                                  let plain = try? LocalClipSyncWire.shortcutOffer(snapshot, seen: UUID(uuidString: raw)),
+                                                  let sealed = try? LocalClipSyncWire.seal(plain, key: key, role: .shortcutBatch) else { channel.close(); return }
+                                            let digest = LocalClipSyncWire.shortcutDigest(plain)
+                                            channel.send(sealed) {
+                                                channel.read(limit: 256) { ack in
+                                                    guard (try? LocalClipSyncWire.open(ack, key: key, role: .shortcutAck)) == digest,
+                                                          let receipt = try? LocalClipSyncWire.seal(digest, key: key, role: .shortcutReceipt) else { channel.close(); return }
+                                                    // A shortcut receipt NEVER retires a clip or modifies the app snapshot.
+                                                    channel.send(receipt) {
+                                                        if let snapshot, snapshot.id != UUID(uuidString: raw) {
+                                                            DispatchQueue.main.async { shortcutAcknowledged(snapshot.id) }
+                                                        }
+                                                        channel.close()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return
+                                }
+                                guard command == "pull" else { channel.close(); return }
                                 // Read the outbox on its owning main queue only after authentication.
                                 DispatchQueue.main.async {
                                     let offered = pending()
@@ -286,6 +324,54 @@ final class LocalClipSyncClient {
                                             // If the connection is lost before receipt, retry is idempotent.
                                             transport.read(limit: 256) { receipt in
                                                 didImport = (try? LocalClipSyncWire.open(receipt, key: key, role: .receipt)) == Data("retired".utf8)
+                                                transport.close()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    func pullShortcuts(pair: Data, seen: UUID?, durableImport: @escaping (SpeechShortcutSnapshot?, @escaping (Bool) -> Void) -> Void,
+              completed: @escaping (Bool) -> Void) {
+        queue.async {
+            guard self.channel == nil, pair.count == 32 else {
+                DispatchQueue.main.async { completed(false) }; return
+            }
+            let token = UUID(); self.generation = token
+            let endpoint = NWEndpoint.hostPort(host: LocalClipSyncWire.host, port: LocalClipSyncWire.port)
+            let conn = NWConnection(to: endpoint, using: LocalClipSyncWire.params())
+            var didImport = false
+            let transport = ClipSyncChannel(conn, queue: self.queue) { [weak self] in
+                guard let self, self.generation == token else { return }
+                self.channel = nil
+                DispatchQueue.main.async { completed(didImport) }
+            }
+            self.channel = transport
+            transport.start { [weak transport] in
+                guard let transport else { return }
+                transport.read(limit: 32) { challenge in
+                    guard let key = try? LocalClipSyncWire.sessionKey(pair: pair, challenge: challenge),
+                          let request = try? LocalClipSyncWire.seal(Data(("shortcut-pull:" + (seen?.uuidString ?? "-")).utf8), key: key, role: .request) else { transport.close(); return }
+                    transport.send(request) {
+                        transport.read(limit: LocalClipSyncWire.maxShortcutFrame) { wire in
+                            guard let plain = try? LocalClipSyncWire.open(wire, key: key, role: .shortcutBatch),
+                                  let offer = try? JSONDecoder().decode(LocalClipSyncWire.ShortcutOffer.self, from: plain),
+                                  (offer.snapshot?.valid ?? true) else { transport.close(); return }
+                            DispatchQueue.main.async {
+                                durableImport(offer.snapshot) { ok in
+                                    self.queue.async {
+                                        guard self.generation == token, self.channel === transport else { return }
+                                        guard ok, let ack = try? LocalClipSyncWire.seal(LocalClipSyncWire.shortcutDigest(plain), key: key, role: .shortcutAck) else { transport.close(); return }
+                                        transport.send(ack) {
+                                            // A receipt confirms the app actually saved its retired outbox.
+                                            // If the connection is lost before receipt, retry is idempotent.
+                                            transport.read(limit: 256) { receipt in
+                                                didImport = (try? LocalClipSyncWire.open(receipt, key: key, role: .shortcutReceipt)) == LocalClipSyncWire.shortcutDigest(plain)
                                                 transport.close()
                                             }
                                         }

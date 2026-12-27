@@ -80,6 +80,7 @@ final class KeyboardViewController: UIInputViewController {
     private var localSyncPair: Data?
     private var localSyncPulling = false
     private var localSyncNext: TimeInterval = 0
+    private var shortcutSyncNext: TimeInterval = 0
     private var localSyncPullToken = UUID()
     private var localSyncSavingPair = false
     private weak var localSyncSetupStatus: UILabel?
@@ -334,6 +335,7 @@ final class KeyboardViewController: UIInputViewController {
         keyboardVisible = true
         localSyncPair = store.usesSharedContainer ? nil : LocalClipSyncKeyStore.load()
         localSyncNext = 0
+        shortcutSyncNext = 0
         lastKeyInteraction = ProcessInfo.processInfo.systemUptime
         lastPasteboardCount = nil
         applyAutoCapitalization()
@@ -534,14 +536,6 @@ final class KeyboardViewController: UIInputViewController {
         }, for: .touchUpInside)
         clear.heightAnchor.constraint(equalToConstant: 36).isActive = true
         bodyStack.addArrangedSubview(clear)
-        if !SpeechShortcutStore.shared {
-            let importShortcuts = key("Import speech shortcuts", special: true) { [weak self] in
-                if SpeechShortcutSync.receive() { self?.showFailure("Speech shortcuts imported.") }
-                else { self?.showFailure("Shortcut transfer unavailable or expired. Send again from ClipHistory; both stores need the same Sarvam key.") }
-            }
-            importShortcuts.heightAnchor.constraint(equalToConstant: 32).isActive = true
-            bodyStack.addArrangedSubview(importShortcuts)
-        }
         bodyStack.addArrangedSubview(key("ABC", special: true) { [weak self] in self?.show(.keys) })
     }
 
@@ -1019,6 +1013,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             self.localSyncPair = pair
             self.localSyncNext = 0
+            self.shortcutSyncNext = 0
             self.show(.history)
             self.showFailure("Automatic sync paired. Keep floating capture running to receive clips.")
         }
@@ -1042,6 +1037,21 @@ final class KeyboardViewController: UIInputViewController {
         localSyncPulling = true
         let token = UUID()
         localSyncPullToken = token
+        if ProcessInfo.processInfo.systemUptime >= shortcutSyncNext {
+            shortcutSyncNext = ProcessInfo.processInfo.systemUptime + 6
+            localSyncClient.pullShortcuts(pair: pair, seen: SpeechShortcutStore.snapshot()?.id, durableImport: { [weak self] snapshot, done in
+                guard let self, self.keyboardVisible, self.hasFullAccess, self.localSyncPullToken == token,
+                      self.panel != .voice, self.panel != .localSyncSetup else { done(false); return }
+                guard let snapshot else { done(true); return }
+                done(SpeechShortcutStore.importSnapshot(snapshot))
+            }, completed: { [weak self] ok in
+                guard let self, self.localSyncPullToken == token else { return }
+                self.localSyncPulling = false
+                self.localSyncNext = ProcessInfo.processInfo.systemUptime + 0.2
+                if !ok { self.shortcutSyncNext = ProcessInfo.processInfo.systemUptime + 12 }
+            })
+            return
+        }
         localSyncClient.pull(pair: pair, durableImport: { [weak self] clips, didImport in
             guard let self, self.keyboardVisible, self.hasFullAccess,
                   self.panel != .voice, self.panel != .localSyncSetup,

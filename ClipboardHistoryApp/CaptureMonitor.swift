@@ -408,6 +408,9 @@ final class CaptureMonitor: NSObject, ObservableObject {
                 self.localSyncNotice = "Keyboard received clips. Pending confirmation kept for safe retry."
                 return false
             }
+        }, shortcuts: { [weak self] in
+            guard let self, self.localSyncGeneration == generation, self.localSyncAvailableNow() else { return nil }
+            return SpeechShortcutStore.snapshot()
         }, unavailable: { [weak self] in
             guard let self, self.localSyncGeneration == generation else { return }
             // Keep key and pending data but do not retry/bind every timer tick.

@@ -42,14 +42,17 @@ import Foundation
         try check(SpeechShortcutStore.read(file).shortcuts == entries, "exact roundtrip")
         try check(!SpeechShortcutStore.save([email,email], to: file), "reject invalid save")
         try check(SpeechShortcutStore.read(file).shortcuts == entries, "old data intact")
-        let now = Date(), secret = "synthetic-fixture-key-not-real"
-        guard let sealed = SpeechShortcutCipher.seal(entries, secret: secret, now: now) else { throw NSError(domain: "seal", code: 1) }
-        try check(!String(decoding: sealed, as: UTF8.self).contains(email.value), "no plaintext in encrypted transfer")
-        try check(SpeechShortcutCipher.open(sealed, secret: secret, now: now)?.shortcuts == entries, "encrypted roundtrip")
-        try check(SpeechShortcutCipher.open(sealed, secret: "wrong", now: now) == nil, "wrong secret")
-        try check(SpeechShortcutCipher.open(sealed, secret: secret, now: now.addingTimeInterval(300)) == nil, "expiry")
-        var tampered = sealed; tampered[tampered.startIndex] ^= 1
-        try check(SpeechShortcutCipher.open(tampered, secret: secret, now: now) == nil, "tampering")
+        let state = try SpeechShortcutStore.read(file)
+        try check(state.revision != nil && state.revisedAt != nil, "persisted revision")
+        let other = folder.appendingPathComponent("keyboard.json")
+        let id = UUID(), date = Date()
+        try check(SpeechShortcutStore.importSnapshot(entries, id: id, createdAt: date, to: other), "snapshot durable import")
+        try check(SpeechShortcutStore.importSnapshot(entries, id: id, createdAt: date, to: other), "same immutable revision idempotent")
+        try check(!SpeechShortcutStore.importSnapshot([email], id: id, createdAt: date, to: other), "changed same revision rejected")
+        try check(!SpeechShortcutStore.importSnapshot([], id: UUID(), createdAt: date.addingTimeInterval(-1), to: other), "stale snapshot rejected")
+        try check(SpeechShortcutStore.read(other).shortcuts == entries, "older revisions cannot overwrite")
+        try check(SpeechShortcutStore.importSnapshot([], id: UUID(), createdAt: date.addingTimeInterval(1), to: other), "deletion propagates")
+        try check(SpeechShortcutStore.read(other).shortcuts.isEmpty, "all deleted")
         print("Speech shortcut checks: \(count) passed")
     }
 }
