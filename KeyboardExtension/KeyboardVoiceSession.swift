@@ -202,9 +202,11 @@ final class KeyboardVoiceSession: NSObject, WKNavigationDelegate, WKUIDelegate, 
         let renderable = !roman.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let text = renderable ? roman : outcome.text
         let native = VoiceText.hasNativeScript(text)
-        guard let shortcuts = SpeechShortcutStore.load() else { fail("Could not read speech shortcuts. Nothing inserted."); return }
+        guard let shortcuts = SpeechShortcutStore.load() else {
+            deliver(VoiceRecognitionResult(text: text, requiresReview: true, reviewReason: "Shortcuts could not be read. Original transcript kept for review.")); return
+        }
         guard let expanded = SpeechShortcutRules.expand(text, shortcuts: shortcuts) else {
-            fail("Expanded dictation is too long. Nothing inserted."); return
+            deliver(VoiceRecognitionResult(text: text, requiresReview: true, reviewReason: "Expanded text is too long. Original transcript kept for review.")); return
         }
         deliver(VoiceRecognitionResult(text: expanded,
             requiresReview: outcome.requiresReview || native || !renderable,
