@@ -317,37 +317,42 @@ final class CaptureMonitor: NSObject, ObservableObject {
     }
 
     /// Explicit one-time setup. This is the only new clipboard write: the user
-    /// pressed Copy pairing key, not an automatic history transfer. The key is
+    /// pressed Connect keyboard, not an automatic history transfer. The secret is
     /// this-device-only, expires from the clipboard, and is filtered from history.
-    func copyLocalPairingKey() {
-        guard !sharedHistory else { return }
+    @discardableResult func prepareKeyboardConnection() -> Bool {
+        guard !sharedHistory else { return false }
         let key: Data
         if let existing = LocalClipSyncKeyStore.load() {
             key = existing
         } else if let created = LocalClipSyncKeyStore.random(), LocalClipSyncKeyStore.save(created) {
             key = created
         } else {
-            localSyncNotice = "Could not create a private pairing key."
-            return
+            localSyncNotice = "Could not start the connection. Try again."
+            return false
         }
         // The keychain is the only durable key store; this text is intentionally
         // copied by the user once for the keyboard setup.
+        // An empty dictionary also gets an acknowledged revision, proving the connection.
+        confirmedShortcutRevision = nil
+        _ = SpeechShortcutStore.ensureSnapshot()
         let token = LocalClipPairing.encode(key)
         UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: token]],
                                       options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
         let count = clipboard.changeCount
-        if UIPasteboard.general.string == token && clipboard.changeCount == count {
+        let ready = UIPasteboard.general.string == token && clipboard.changeCount == count
+        if ready {
             lastChange = count
             blockedChange = nil
             localSyncConfigured = true
-            localSyncNotice = "Key copied. Open keyboard history → Auto sync → Paste pairing key. Then copy normally."
+            localSyncNotice = "Choose ClipHistory, then tap Paste to connect."
         } else {
             localSyncConfigured = true
-            localSyncNotice = "Pairing key created, but copying was not confirmed. Try Copy pairing key again."
+            localSyncNotice = "Could not prepare the connection. Try again."
         }
         _ = scrubExactSecret(token)
         _ = store.scrubExactSecret(token)
         updateLocalSyncServer()
+        return ready
     }
 
     func retryLocalSync() {
@@ -420,7 +425,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
         }, unavailable: { [weak self] in
             guard let self, self.localSyncGeneration == generation else { return }
             // Keep key and pending data but do not retry/bind every timer tick.
-            self.localSyncNotice = "Device-local sync unavailable. Tap Retry local connection, or use Send."
+            self.localSyncNotice = "Keyboard unavailable. Reopen ClipHistory or reconnect in Settings."
         })
     }
 

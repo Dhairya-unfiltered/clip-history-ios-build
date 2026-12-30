@@ -5,6 +5,12 @@ import CryptoKit
 /// copy must never enter the history database or floating capture outbox.
 enum LocalClipPairing {
     static let prefix = "cliphistory-sync-v1:"
+    // Nonsecret marker in the app’s dedicated connection field. Never carries a credential.
+    static let connectionMarker = "ClipHistory connect"
+    static let shortcutMarker = "ClipHistory update"
+    static func isConnectionContext(_ before: String?, _ after: String?, _ selected: String?) -> Bool {
+        return (before ?? "") + (selected ?? "") + (after ?? "") == connectionMarker
+    }
     static func encode(_ key: Data) -> String { prefix + key.base64EncodedString() }
     static func decode(_ text: String) -> Data? {
         guard text.utf8.count == prefix.utf8.count + 44,

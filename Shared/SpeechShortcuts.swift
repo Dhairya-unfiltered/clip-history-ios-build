@@ -118,9 +118,11 @@ enum SpeechShortcutStore {
         guard let validated = SpeechShortcutRules.validate(items) else { return false }
         do {
             var state = try read(url)
+            if state.revision != nil, state.shortcuts == validated { return true }
             state.shortcuts = validated
             state.revision = UUID()
-            state.revisedAt = Date()
+            let now = Date()
+            state.revisedAt = max(now, state.revisedAt?.addingTimeInterval(0.001) ?? now)
             try write(state, to: url)
             return true
         } catch { return false }
@@ -144,6 +146,11 @@ enum SpeechShortcutStore {
             try write(state, to: url)
             return true
         } catch { return false }
+    }
+    /// Establish a revision even for an empty first-run dictionary. Never replaces unreadable data.
+    static func ensureSnapshot() -> Bool {
+        guard let items = load() else { return false }
+        return save(items)
     }
     static func snapshot() -> SpeechShortcutSnapshot? {
         guard let url = fileURL, let state = try? read(url),

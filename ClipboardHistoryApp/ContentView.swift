@@ -35,6 +35,7 @@ struct ContentView: View {
     @State private var batchPage = 0
     @State private var showVoice = false
     @State private var showSpeechShortcuts = false
+    @State private var showKeyboardConnection = false
     @State private var micPermission = ClipMicAccess.current
 
     var body: some View {
@@ -42,25 +43,7 @@ struct ContentView: View {
             List {
                 Section {
                     captureCard
-                } header: { Text("Floating capture") }
-                if !monitor.sharedHistory {
-                    Section("Keyboard sync") {
-                        Text("Pair once to sync copies automatically while ClipHistory or its floating window is running. Everything stays on this phone.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Button(monitor.localSyncConfigured ? "Copy pairing key again" : "Enable & copy pairing key") {
-                            monitor.copyLocalPairingKey()
-                        }
-                        Text("Copy the setup key, open keyboard History → Auto sync, and paste it there. The key temporarily replaces your clipboard and expires after two minutes.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if monitor.localSyncConfigured {
-                            Button("Retry local connection") { monitor.retryLocalSync() }
-                            Button("Disable local sync", role: .destructive) { monitor.disableLocalSync() }
-                        }
-                        if let notice = monitor.localSyncNotice {
-                            Text(notice).font(.footnote).foregroundStyle(.secondary)
-                        }
-                    }
-                }
+                } header: { Text("Clipboard") }
                 if monitor.isActive || monitor.hasUnreadableSession || monitor.requiresBatchAction || (!monitor.items.isEmpty && !monitor.transferPrepared) {
                     Section { batch } header: { Text("Captured clips") }
                 } else if monitor.transferPrepared {
@@ -68,7 +51,7 @@ struct ContentView: View {
                 }
                 Section {
                     Button { showVoice = true } label: {
-                        toolRow("Voice", detail: monitor.isActive || monitor.isStarting ? "Stop floating capture first" : "Sarvam dictation", icon: "mic")
+                        toolRow("Voice typing", detail: monitor.isActive || monitor.isStarting ? "Stop floating capture first" : "Microphone and API settings", icon: "mic")
                     }
                     .buttonStyle(.plain)
                     .disabled(monitor.isActive || monitor.isStarting)
@@ -85,13 +68,13 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                     }
                     Button { showSpeechShortcuts = true } label: {
-                        toolRow("Speech shortcuts", detail: "Say a phrase to insert your saved text", icon: "text.badge.plus")
+                        toolRow("Speech shortcuts", detail: "Your phrases and replacements", icon: "text.badge.plus")
                     }.buttonStyle(.plain)
                     Button { showEmojiShortcuts = true } label: {
                         toolRow("Emoji shortcuts", detail: "Customize emoji search", icon: "face.smiling")
                     }
                     .buttonStyle(.plain)
-                } header: { Text("Keyboard tools") }
+                } header: { Text("Keyboard") }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("ClipHistory")
@@ -106,6 +89,7 @@ struct ContentView: View {
                 EmojiShortcutView(sharedHistory: monitor.sharedHistory, transfer: monitor.exportToKeyboard)
             }
             .sheet(isPresented: $preferences) { settings }
+            .sheet(isPresented: $showKeyboardConnection) { KeyboardConnectionView(monitor: monitor, updateOnly: false) }
             .sheet(isPresented: $showVoice) { VoiceDictationView(scrubFloating: { monitor.scrubExactSecret($0) }) }
             .alert("Send captured clips?", isPresented: $confirmSend) {
                 Button("Send") { monitor.exportToKeyboard() }
@@ -181,6 +165,10 @@ struct ContentView: View {
             .background(Color(uiColor: .label), in: RoundedRectangle(cornerRadius: 11))
             .opacity(monitor.isStarting ? 0.45 : 1)
             .disabled(monitor.isStarting)
+            if !monitor.sharedHistory && !monitor.localSyncConfigured {
+                Button("Connect keyboard") { showKeyboardConnection = true }
+                    .font(.subheadline.weight(.medium))
+            }
             if let sync = monitor.autoSyncNotice, monitor.sharedHistory {
                 Text(sync).font(.footnote).foregroundStyle(.secondary)
             }
@@ -278,16 +266,24 @@ struct ContentView: View {
                     Button("Open iPhone Settings") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
-                    Text("Add ClipHistory under General → Keyboard → Keyboards and enable Allow Full Access to capture copied text and paste using the keyboard.")
+                    Text("General → Keyboard → Keyboards → ClipHistory. Turn on Full Access.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                if !monitor.sharedHistory {
+                    Section("Keyboard connection") {
+                        NavigationLink("Connect or update keyboard") { KeyboardConnectionView(monitor: monitor, updateOnly: false) }
+                        if monitor.localSyncConfigured {
+                            Button("Disconnect keyboard", role: .destructive) { monitor.disableLocalSync() }
+                        }
+                    }
+                }
                 Section("Predictive text") {
-                    Text("The keyboard learns frequently typed individual words on your phone. Long-press the suggestion strip to manage or clear learning. No manual dictionary or sync is required.")
+                    Text("Suggestions learn on-device. Long-press suggestions to manage learning.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Privacy") {
                     Label("On-device storage", systemImage: "lock")
-                    Text("The main app captures only while floating capture is active. Full clipboard history lives in the keyboard. iOS may request clipboard permission and can restrict background capture; overwritten text cannot be recovered. Voice uses Sarvam cloud only when you tap the microphone; your API key stays in your device’s private Keychain.")
+                    Text("History and shortcuts stay on your iPhone. Floating capture must be active to collect copies in the background. Voice audio is sent to Sarvam only when you record; your key stays in Keychain.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }

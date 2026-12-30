@@ -44,6 +44,17 @@ import Foundation
         try check(SpeechShortcutStore.read(file).shortcuts == entries, "old data intact")
         let state = try SpeechShortcutStore.read(file)
         try check(state.revision != nil && state.revisedAt != nil, "persisted revision")
+        try check(SpeechShortcutStore.save(entries, to: file), "unchanged save")
+        try check(SpeechShortcutStore.read(file).revision == state.revision, "unchanged Save doesn’t create an unsynced revision")
+        try check(SpeechShortcutStore.save([email], to: file), "edited shortcut list saves")
+        let edited = try SpeechShortcutStore.read(file)
+        try check(edited.revision != state.revision && edited.revisedAt! > state.revisedAt!, "changed revisions advance monotonically")
+        try check(SpeechShortcutStore.save([], to: file), "delete all shortcuts")
+        let deleted = try SpeechShortcutStore.read(file)
+        try check(deleted.shortcuts.isEmpty && deleted.revisedAt! > edited.revisedAt!, "deletions get a revision")
+        let emptyFile = folder.appendingPathComponent("empty.json")
+        try check(SpeechShortcutStore.save([], to: emptyFile), "empty first-run dictionary has a revision")
+        try check(SpeechShortcutStore.read(emptyFile).revision != nil, "connection can acknowledge empty dictionary")
         let other = folder.appendingPathComponent("keyboard.json")
         let id = UUID(), date = Date()
         try check(SpeechShortcutStore.importSnapshot(entries, id: id, createdAt: date, to: other), "snapshot durable import")
@@ -51,8 +62,12 @@ import Foundation
         try check(!SpeechShortcutStore.importSnapshot([email], id: id, createdAt: date, to: other), "changed same revision rejected")
         try check(!SpeechShortcutStore.importSnapshot([], id: UUID(), createdAt: date.addingTimeInterval(-1), to: other), "stale snapshot rejected")
         try check(SpeechShortcutStore.read(other).shortcuts == entries, "older revisions cannot overwrite")
+        let keyboardShortcuts = try SpeechShortcutStore.read(other).shortcuts
+        try check(SpeechShortcutRules.expand("My EMAIL, literal email.", shortcuts: keyboardShortcuts) == "My person@example.invalid, email.", "imported keyboard dictionary expands exact voice text")
         try check(SpeechShortcutStore.importSnapshot([], id: UUID(), createdAt: date.addingTimeInterval(1), to: other), "deletion propagates")
         try check(SpeechShortcutStore.read(other).shortcuts.isEmpty, "all deleted")
+        let afterDeletion = try SpeechShortcutStore.read(other).shortcuts
+        try check(SpeechShortcutRules.expand("email", shortcuts: afterDeletion) == "email", "deleted shortcut no longer expands")
         print("Speech shortcut checks: \(count) passed")
     }
 }

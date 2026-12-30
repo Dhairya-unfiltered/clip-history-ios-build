@@ -9,6 +9,11 @@ import CryptoKit
     static func main() throws {
         let pair = Data(repeating: 0x31, count: 32)
         let wrongPair = Data(repeating: 0x32, count: 32)
+        require(LocalClipPairing.isConnectionContext(LocalClipPairing.connectionMarker, nil, nil), "Setup field at end")
+        require(LocalClipPairing.isConnectionContext("ClipHistory ", "connect", nil), "Setup field split at cursor")
+        require(LocalClipPairing.isConnectionContext(nil, nil, LocalClipPairing.connectionMarker), "Selected setup field")
+        require(!LocalClipPairing.isConnectionContext("Other " + LocalClipPairing.connectionMarker, nil, nil), "Ordinary text does not open setup")
+        require(!LocalClipPairing.isConnectionContext(LocalClipPairing.shortcutMarker, nil, nil), "Refresh does not open pairing")
         let token = LocalClipPairing.encode(pair)
         require(LocalClipPairing.decode(token) == pair, "Pairing token round-trips")
         require(LocalClipPairing.decode(token + " ") == nil, "Only exact pairing token format is recognized")
