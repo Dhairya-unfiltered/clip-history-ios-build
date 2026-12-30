@@ -175,7 +175,15 @@ struct KeyboardConnectionView: View {
             List {
                 if current {
                     Section {
-                        Label("Keyboard up to date", systemImage: "checkmark.circle")
+                        Label("Shortcuts synced", systemImage: "checkmark.circle")
+                        if !monitor.sharedHistory && !updateOnly {
+                            Button("Reconnect keyboard") {
+                                if monitor.prepareKeyboardConnection() {
+                                    connecting = true
+                                    focusKeyboard()
+                                }
+                            }
+                        }
                     }
                 } else {
                     Section {

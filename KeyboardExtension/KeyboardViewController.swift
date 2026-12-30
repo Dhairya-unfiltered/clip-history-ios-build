@@ -1044,9 +1044,12 @@ final class KeyboardViewController: UIInputViewController {
     private func pullLocalSyncIfNeeded() {
         guard keyboardVisible, hasFullAccess, !store.usesSharedContainer,
               !localSyncPulling, !sarvamKeyEditing, !sarvamSavingKey,
-              panel != .voice, panel != .localSyncSetup,
+              panel != .localSyncSetup,
               let pair = localSyncPair,
               ProcessInfo.processInfo.systemUptime >= localSyncNext else { return }
+        // A recording may finish before a delayed shortcut pull; allow only the
+        // small authenticated shortcut snapshot to refresh during voice. Clip pulls wait.
+        if panel == .voice && ProcessInfo.processInfo.systemUptime < shortcutSyncNext { return }
         localSyncPulling = true
         let token = UUID()
         localSyncPullToken = token

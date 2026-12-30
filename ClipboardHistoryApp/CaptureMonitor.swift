@@ -22,7 +22,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
     private var waitingForAutoSyncCapacity = false
     @Published private(set) var localSyncConfigured = LocalClipSyncKeyStore.load() != nil
     @Published private(set) var localSyncNotice: String?
-    @Published private(set) var confirmedShortcutRevision: UUID?
+    private static let shortcutReceiptKey = "ClipHistory.LastConfirmedShortcutRevision"
+    @Published private(set) var confirmedShortcutRevision: UUID? = UserDefaults.standard.string(forKey: "ClipHistory.LastConfirmedShortcutRevision").flatMap(UUID.init(uuidString:))
     private let localSyncServer = LocalClipSyncServer()
     private var runningLocalKey: Data?
     private var localSyncGeneration = UUID()
@@ -334,6 +335,7 @@ final class CaptureMonitor: NSObject, ObservableObject {
         // copied by the user once for the keyboard setup.
         // An empty dictionary also gets an acknowledged revision, proving the connection.
         confirmedShortcutRevision = nil
+        UserDefaults.standard.removeObject(forKey: Self.shortcutReceiptKey)
         _ = SpeechShortcutStore.ensureSnapshot()
         let token = LocalClipPairing.encode(key)
         UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: token]],
@@ -366,7 +368,8 @@ final class CaptureMonitor: NSObject, ObservableObject {
         guard !sharedHistory, LocalClipSyncKeyStore.remove() else { return }
         localSyncConfigured = false
         confirmedShortcutRevision = nil
-        localSyncNotice = "Auto sync disabled. Pending clips are kept."
+        UserDefaults.standard.removeObject(forKey: Self.shortcutReceiptKey)
+        localSyncNotice = "Keyboard disconnected. Pending clips are kept."
         waitingForAutoSyncCapacity = false
         stopLocalSyncServer()
     }
@@ -421,7 +424,10 @@ final class CaptureMonitor: NSObject, ObservableObject {
         }, shortcutAcknowledged: { [weak self] revision in
             guard let self, self.localSyncGeneration == generation, self.localSyncAvailableNow(),
                   SpeechShortcutStore.snapshot()?.id == revision else { return }
-            if self.confirmedShortcutRevision != revision { self.confirmedShortcutRevision = revision }
+            if self.confirmedShortcutRevision != revision {
+                UserDefaults.standard.set(revision.uuidString, forKey: Self.shortcutReceiptKey)
+                self.confirmedShortcutRevision = revision
+            }
         }, unavailable: { [weak self] in
             guard let self, self.localSyncGeneration == generation else { return }
             // Keep key and pending data but do not retry/bind every timer tick.
